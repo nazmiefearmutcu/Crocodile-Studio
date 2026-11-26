@@ -45,6 +45,7 @@ data/
 .custom_pools_ipc.json
 .custom_pools_ipc.json.lock
 .payments_db.json
+/studio-data/
 
 # Scratch scripts
 test_debug.py

@@ -1,6 +1,6 @@
 # Crocodile Studio geliştirme planı
 
-**26 Kasım 2026 · İnceleme ve onay için · Başlangıç sürümü 0.8.3**
+**26 Kasım 2026 · Aşama 0 ve ilk veri dilimi onaylandı · Başlangıç sürümü 0.8.3**
 
 ## 1. Ürün hedefi
 
@@ -167,4 +167,17 @@ Aşama raporu, commit/kaynak referansı, SHA-256, tarayıcı ve makine, fixture 
 | Yeni araçlar ekranı tekrar karmaşıklaştırıyor | Önce grafikten yapılan günlük görevler, ileri ayarlar yandan veya katlanır. İlk kullanıcı denemelerinde arama, alarm ve backtest görevleri zamanlanır. | İhtiyaç veya ölçülmüş kazanım göstermeyen kontrol ana ekrana eklenmez. |
 | Sağlayıcı veya paket değişiminde erişim kesiliyor | Önce izole port ve durum dizini. Sürüm manifesti, yedek ve şema geçişi doğrula. Geçici ağ hatasında kaynak durumu görünür. | Aktif kurulum doğrulama kapısından sonra güncellenir. Başlangıç paketi ve durum yedeği geri dönüş noktasıdır. |
 
-Önerilen onay kapsamı **Aşama 0 ve Aşama 1’in BTC/USDT + NVDA veri tutarlılığı dilimi**. Referans sürüm, ölçüm altyapısı, yerel test paketi ve ilk veri hattı ilk onaydan sonra üretilecek. Ücretli piyasa verisi, veri dağıtımı ve geniş özellik dilimleri ilgili karar kapısında ayrıca değerlendirilir. Kullanıcı incelemesinden çıkan değişiklikler, bu plan ve kabul ölçütleri üzerinde işlenir.
+Onaylanan uygulama kapsamı **Aşama 0 ve Aşama 1’in BTC/USDT + NVDA veri tutarlılığı dilimi**. Ücretli piyasa verisi, veri dağıtımı ve geniş özellik dilimleri ilgili karar kapısında değerlendirilir. Kullanıcı incelemesinden çıkan değişiklikler, bu plan ve kabul ölçütleri üzerinde işlenir.
+
+## 10. İlk teslimin kanıtı
+
+**0.9.0 paketi:** 422 dosya. SHA-256 `6b46547613ffa1dd001d4351f87245fa46ba1dcaf971199412cc7e91b2505827`. Aynı yerel girdilerden üretilen iki arşiv bayt düzeyinde eşit. İzole yükseltmede paketlenmiş altı web dosyası ve 0.8.3’te oluşturulan bir test alarmı doğrulandı. Ruff ve 77 Python testi geçti. Paketleme ve ölçüm araçları Studio kaynak ağacında.
+
+| Kontrol | İlk teslim sonucu |
+| --- | --- |
+| NVDA kaynağı | Yahoo günlük ve 1 dk açık mumları, aynı Yahoo kotasyonuyla doğrulandı. Alpaca IEX işlemi kontrollü tarayıcı testinde ayrı Akış görünümünde kaldı. Gerçek NVDA kontrolü 26 Kasım tatilinde günlük geçmiş ve son kotasyonu kapsadı. |
+| BTC veri kaybı | Enjekte edilen sıra boşluğunda geçici mum kaldırıldı. Uygulama aynı Binance feed’inden son mumları yeniden istedi ve yeni doğal mum gelene kadar yetim işlemi çizmedi. Boşluk uyarısı akış devam ederken görünür kaldı. |
+| BTC otomatik geçmiş | Gerçek piyasa verisinde 650 → 1.300 → 1.950 bar. Görünür konum korundu ve haftalık kaynaktaki bitiş bir kez bildirildi. |
+| Yerel süreler | 10 temiz başlatma p95 **254,6 ms**. 30 sıcak zaman aralığı geçişi p95 **84,4 ms**. Başlangıç 0.8.3 örneğinde sırasıyla **255,9 ms** ve **67,0 ms**. İki koşu aynı Edge 158, 1440 × 900 ekran ve AMD Ryzen 7 PRO 5750G cihazda sabit veriyle yapıldı. |
+
+İlk veri dilimi kaynak tutarlılığı ve bağlantı kurtarmasına odaklandı. P2 performans çalışması, sıcak geçişteki p95 farkını tekrarlı karşılaştırmayla inceleyecek. Aynı feed’den Alpaca geçmiş-canlı birleşimi, hakları doğrulanmış canlı BIST ve L2 olay arşivi sonraki aşamaların teslimidir.
