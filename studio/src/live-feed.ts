@@ -279,3 +279,228 @@ export function millisecondTime(ms?: number) {
   const value = new Date(ms);
   return `${value.toLocaleTimeString('tr-TR')},${String(value.getMilliseconds()).padStart(3, '0')}`;
 }
+
+export type StockTick = {
+  type: 'tick';
+  symbol: string;
+  price: number;
+  changePercent?: number | null;
+  time: number;
+  receivedAt: number;
+  session: 'pre' | 'regular' | 'post';
+  dayVolume?: number | null;
+  lastSize?: number | null;
+  bid?: number | null;
+  ask?: number | null;
+  feed?: FeedIdentity;
+  sourceTimeNs?: string;
+};
+
+type StockFrame = {
+  key: string;
+  state: FeedState;
+  tick?: StockTick;
+  revision: number;
+};
+
+const latestStockTicks = new Map<string, StockTick>();
+
+export function stockBucketTime(
+  tickSec: number,
+  interval: Interval,
+  baseLast: Bar | undefined,
+  session: StockTick['session'],
+  sessionStart?: number,
+) {
+  if (interval === '1d') {
+    const utcDay = Math.floor(tickSec / 86400) * 86400;
+    if (baseLast && (baseLast.closed === false || utcDay <= baseLast.time || session === 'post')) {
+      return baseLast.time;
+    }
+    return utcDay;
+  }
+  const step = seconds[interval];
+  if (session === 'regular' && sessionStart !== undefined && tickSec >= sessionStart) {
+    return sessionStart + Math.floor((tickSec - sessionStart) / step) * step;
+  }
+  return Math.floor(tickSec / step) * step;
+}
+
+export class StockLiveCandles {
+  private readonly candles = new Map<number, Bar>();
+  private lastDayVol?: number;
+  private lastDayKey?: number;
+
+  reset() {
+    this.candles.clear();
+    this.lastDayVol = undefined;
+    this.lastDayKey = undefined;
+  }
+
+  apply(
+    ticks: StockTick[],
+    interval: Interval,
+    baseBars: Bar[],
+    extended: boolean,
+    sessionStart?: number,
+  ) {
+    const baseLast = baseBars.at(-1);
+    let updated = false;
+    for (const tick of ticks) {
+      if (tick.session !== 'regular' && !extended) continue;
+      const tickSec = Math.floor(tick.time / 1000);
+      const time = stockBucketTime(tickSec, interval, baseLast, tick.session, sessionStart);
+      if (baseLast && time < baseLast.time) continue;
+
+      const dayKey = Math.floor(tickSec / 86400);
+      let volDelta = 0;
+      if (tick.dayVolume != null && tick.dayVolume >= 0) {
+        if (this.lastDayKey === dayKey && this.lastDayVol !== undefined && tick.dayVolume >= this.lastDayVol) {
+          volDelta = tick.dayVolume - this.lastDayVol;
+        }
+        this.lastDayKey = dayKey;
+        this.lastDayVol = tick.dayVolume;
+      }
+
+      const existing = this.candles.get(time) ?? (baseLast?.time === time ? baseLast : undefined);
+      const next: Bar = existing ? {
+        ...existing,
+        close: tick.price,
+        high: Math.max(existing.high, tick.price),
+        low: Math.min(existing.low, tick.price),
+        volume: existing.volume != null ? existing.volume + volDelta : volDelta > 0 ? volDelta : existing.volume,
+        sampledAt: tickSec,
+        session: tick.session,
+        feed: tick.feed ?? existing.feed,
+        closed: false,
+      } : {
+        time,
+        open: tick.price,
+        high: tick.price,
+        low: tick.price,
+        close: tick.price,
+        volume: volDelta > 0 ? volDelta : null,
+        sampledAt: tickSec,
+        session: tick.session,
+        feed: tick.feed,
+        closed: false,
+      };
+      this.candles.set(time, next);
+      updated = true;
+    }
+    if (this.candles.size > 160) {
+      const keys = [...this.candles.keys()].sort((a, b) => a - b);
+      for (const k of keys.slice(0, -160)) this.candles.delete(k);
+    }
+    return updated;
+  }
+
+  merge(baseBars: Bar[]) {
+    if (!this.candles.size) return { history: baseBars, tail: [] as Bar[] };
+    const lastBaseTime = baseBars.at(-1)?.time;
+    const tail = Array.from(this.candles.values())
+      .filter(bar => lastBaseTime === undefined || bar.time >= lastBaseTime)
+      .sort((a, b) => a.time - b.time);
+    if (!tail.length) return { history: baseBars, tail: [] as Bar[] };
+    const cutoff = tail[0].time;
+    const history = lastBaseTime !== undefined && cutoff <= lastBaseTime
+      ? baseBars.filter(bar => bar.time < cutoff)
+      : baseBars;
+    return { history, tail };
+  }
+}
+
+export function useStockStream(symbol: string | null, onTicks?: (ticks: StockTick[]) => void) {
+  const key = symbol ?? '';
+  const [frame, setFrame] = useState<StockFrame>();
+  const handler = useRef(onTicks);
+  handler.current = onTicks;
+
+  useEffect(() => {
+    if (!symbol) return;
+    const streamSymbol = symbol;
+    const url = new URL(`/api/stock-stream?${new URLSearchParams({ symbol: streamSymbol })}`, location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    let socket: WebSocket | undefined;
+    let timer: number | undefined;
+    let raf: number | undefined;
+    let timerFrame: number | undefined;
+    let closed = false;
+    let backoff = 500;
+    let status: FeedState = 'connecting';
+    let revision = 0;
+    let pending: StockTick[] = [];
+
+    function dispatch() {
+      raf = undefined;
+      timerFrame = undefined;
+      if (closed) return;
+      const batch = pending;
+      pending = [];
+      if (batch.length) {
+        handler.current?.(batch);
+        revision++;
+      }
+      setFrame({ key, state: status, tick: latestStockTicks.get(streamSymbol), revision });
+    }
+
+    function publish() {
+      if (raf !== undefined || timerFrame !== undefined) return;
+      if (document.hidden) timerFrame = window.setTimeout(dispatch, 120);
+      else raf = requestAnimationFrame(dispatch);
+    }
+
+    function visibilityChanged() {
+      if (raf !== undefined) cancelAnimationFrame(raf);
+      if (timerFrame !== undefined) window.clearTimeout(timerFrame);
+      raf = undefined;
+      timerFrame = undefined;
+      publish();
+    }
+
+    function connect() {
+      if (closed) return;
+      socket = new WebSocket(url);
+      socket.onmessage = event => {
+        let incoming: FeedStatus | StockTick;
+        try { incoming = JSON.parse(String(event.data)); } catch { return; }
+        if (incoming.type === 'status') {
+          status = incoming.state;
+        } else if (incoming.type === 'tick' && incoming.symbol === streamSymbol) {
+          status = 'live';
+          backoff = 500;
+          latestStockTicks.set(streamSymbol, incoming);
+          pending.push(incoming);
+          if (pending.length > 512) pending = pending.slice(-256);
+        } else return;
+        publish();
+      };
+      socket.onclose = () => {
+        if (closed) return;
+        status = 'reconnecting';
+        pending = [];
+        publish();
+        timer = window.setTimeout(connect, backoff);
+        backoff = Math.min(10000, backoff * 2);
+      };
+    }
+
+    connect();
+    document.addEventListener('visibilitychange', visibilityChanged);
+    return () => {
+      closed = true;
+      if (raf !== undefined) cancelAnimationFrame(raf);
+      window.clearTimeout(timerFrame);
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', visibilityChanged);
+      if (socket) {
+        socket.onmessage = null;
+        socket.onclose = null;
+        socket.close();
+      }
+    };
+  }, [symbol, key]);
+
+  const active = frame?.key === key ? frame : { key, state: 'connecting' as const, revision: 0 };
+  return { ...active, tick: symbol ? active.tick ?? latestStockTicks.get(symbol) : undefined };
+}

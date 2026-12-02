@@ -15,13 +15,13 @@ export function Settings({ preference, setPreference, flow, setFlow, close, equi
   return <dialog ref={ref} onCancel={close} className="dialog settings-drawer" aria-label="Ayarlar" onClick={event => {
     if (event.target === event.currentTarget && event.clientX < event.currentTarget.getBoundingClientRect().left) close();
   }}>
-    <div className="dialog-title"><div><h2>Ayarlar</h2><p>Crocodile Studio 0.9.0</p></div><button className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
+    <div className="dialog-title"><div><h2>Ayarlar</h2><p>Crocodile Studio 0.14.0</p></div><button className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
     <div className="settings-body">
       <label className="alert-form-item">Veri kaynağı <select aria-label="Veri kaynağı tercihi" value={preference} onChange={event => setPreference(event.target.value as SourcePreference)}>
         <option value="auto">Otomatik</option><option value="live">Binance Spot</option><option value="stock">Hisse piyasaları</option><option value="lake">Crocodile arşivi</option>
       </select></label>
       <p className="muted">Otomatik arama, seçilen sembole uygun kaynağı kullanır.</p>
-      <p className="muted">{equityLive ? `ABD hisselerinde Alpaca ${equityLive.toUpperCase()} akışı yapılandırıldı.` : 'ABD hisseleri için canlı veri bağlantısı yapılandırılmadı.'}</p>
+      <p className="muted">Hisseler için canlı WebSocket akışı (Yahoo) aktif. {equityLive ? `ABD hisselerinde Alpaca ${equityLive.toUpperCase()} işlem defteri de yapılandırıldı.` : ''}</p>
       <h3>Emir akışı</h3>
       <div className="strategy-range">
         <label className="alert-form-item">Delta dönemi <select value={flow.periodMinutes ?? defaultFlowOptions.periodMinutes} onChange={event => setFlow({ ...flow, periodMinutes: Number(event.target.value) })}>

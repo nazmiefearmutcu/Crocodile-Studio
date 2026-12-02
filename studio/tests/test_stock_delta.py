@@ -1,167 +1,153 @@
-"""The estimated delta follows exchange-aligned OHLCV candles."""
+"""Verify that the stock delta uses only complete native directional volume."""
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-import pytest
-from studio import stock_delta
+import polars as pl
 from studio.market import NS_PER_SECOND, ResponseCache
+from studio.stock_delta import stock_volume_delta
+
+from crocodile.core.schema.enums import AssetClass
+from crocodile.core.schema.provenance import Provenance
+from crocodile.core.schema.records import OHLCV
+from crocodile.core.store.parquet_sink import ParquetSink
+
+SYMBOL = "THYAO@XIST"
+MONDAY = int(datetime(2026, 11, 23, tzinfo=UTC).timestamp())
+DAY = 86_400
 
 
-def _time(hour: int = 0, minute: int = 0) -> int:
-    return int(datetime(2026, 11, 20, hour, minute, tzinfo=UTC).timestamp())
+def _bar(time: int, **overrides) -> OHLCV:
+    values = {
+        "source": "bist_archive",
+        "symbol": SYMBOL,
+        "symbol_raw": "THYAO",
+        "source_ts": time * NS_PER_SECOND,
+        "local_ts": (time + DAY) * NS_PER_SECOND,
+        "asset_class": AssetClass.EQUITY,
+        "interval": "1d",
+        "open": 100,
+        "high": 108,
+        "low": 96,
+        "close": 106,
+        "volume": 100,
+        "buy_volume": 36,
+        "sell_volume": 64,
+    }
+    return OHLCV(**(values | overrides))
 
 
-class _Provider:
-    def __init__(
-        self, session: tuple[int, int] | None = None, *, fine_gap: int | None = None
-    ) -> None:
-        self.calls = []
-        self.session = session
-        self.fine_gap = fine_gap
-
-    async def fetch_chart(self, symbol: str, **kwargs):
-        self.calls.append((symbol, kwargs))
-        rows = [
-            (_time(14, 30), 100, 101, 100),
-            (_time(14, 35), 102, 102, 200),
-            (_time(14, 40), 102, 102, 300),
-            (_time(15, 25), 102, 101, 400),
-            (_time(15, 30), 101, 100, 500),
-            (_time(15, 35), 100, 100, 600),
-            (_time(16, 2), 100, 105, 10_000),  # Off-grid last-trade snapshot.
-            (_time(16, 5), 100, 105, 20_000),  # Lower candle hasn't closed yet.
-        ]
-        lower = kwargs["interval"]
-        if lower == "1m":
-            rows = [
-                (stamp, 100, 101 if index % 2 == 0 else 99, 100)
-                for index, stamp in enumerate(range(_time(14, 30), _time(15, 35), 60))
-                if stamp != self.fine_gap
-            ]
-            rows.append((_time(15, 35) + 30, 105, 105, 0))  # Unaligned quote-only update.
-        result = {
-            "meta": {
-                "symbol": symbol,
-                "instrumentType": "EQUITY",
-                "exchangeName": "NMS",
-                "exchangeTimezoneName": "America/New_York",
-                "currency": "USD",
-                "dataGranularity": lower,
-            },
-            "timestamp": [row[0] for row in rows],
-            "indicators": {
-                "quote": [
-                    {
-                        "open": [row[1] for row in rows],
-                        "high": [max(row[1], row[2]) for row in rows],
-                        "low": [min(row[1], row[2]) for row in rows],
-                        "close": [row[2] for row in rows],
-                        "volume": [row[3] for row in rows],
-                    }
-                ]
-            },
-        }
-        if lower == "1m":
-            result["meta"]["regularMarketTime"] = _time(15, 35) + 30
-        if self.session:
-            start, end = self.session
-            result["meta"].update(
-                exchangeName="IST",
-                currency="TRY",
-                exchangeTimezoneName="Europe/Istanbul",
-                tradingPeriods={"regular": [[{"start": start, "end": end}]]},
-            )
-            result["timestamp"] = [start + value - _time(14, 30) for value in result["timestamp"]]
-        return 200, {"chart": {"result": [result]}}
+async def _archive(data_dir, *bars: OHLCV):
+    sink = ParquetSink(data_dir)
+    for bar in bars:
+        await sink.put(bar)
+    await sink.flush()
+    return SimpleNamespace(data_dir=data_dir, cache=ResponseCache())
 
 
-def _delta(time, delta, volume, samples, sampled_through, lower="5m"):
-    return {
-        "time": time,
-        "delta": delta,
-        "volume": volume,
-        "samples": samples,
-        "sampledThrough": sampled_through,
-        "lowerInterval": lower,
+async def test_missing_thyao_archive_returns_no_coverage_without_a_price_provider(tmp_path):
+    market = SimpleNamespace(data_dir=tmp_path / "absent", cache=ResponseCache())
+    response = await stock_volume_delta(market, SYMBOL, "1d", MONDAY, MONDAY + DAY)
+    assert response == {
+        "symbol": SYMBOL,
+        "interval": "1d",
+        "method": "native_directional_volume",
+        "source": None,
+        "bars": [],
+        "reason": "no_coverage",
     }
 
 
-@pytest.mark.asyncio
-async def test_stock_volume_delta_uses_smaller_candles_and_preserves_session_anchor(monkeypatch):
-    monkeypatch.setattr(stock_delta, "now_ns", lambda: _time(16, 7) * NS_PER_SECOND)
-    provider = _Provider()
-    market = SimpleNamespace(cache=ResponseCache(), stock_chart=provider)
-    hour = await stock_delta.stock_volume_delta(market, "NVDA", "1h", _time(14, 30), _time(15, 30))
-    assert hour["method"] == "estimated"
-    assert hour["lowerInterval"] == "5m"
-    assert hour["lowerIntervals"] == ["5m"]
-    assert hour["bars"] == [
-        _delta(_time(14, 30), 200, 1000, 4, _time(15, 30)),
-        _delta(_time(15, 30), -1100, 1100, 2, _time(15, 40)),
-    ]
-    assert (
-        await stock_delta.stock_volume_delta(market, "NVDA", "1h", _time(14, 30), _time(15, 30))
-        is hour
+async def test_stock_delta_keeps_exact_listing_interval_time_window_and_one_source(tmp_path):
+    market = await _archive(
+        tmp_path,
+        _bar(MONDAY - DAY),
+        _bar(MONDAY),
+        _bar(MONDAY + DAY, source="other_archive"),
+        _bar(MONDAY + 2 * DAY, buy_volume=100, sell_volume=0),
+        _bar(MONDAY + 3 * DAY),
+        _bar(MONDAY + DAY, symbol="THYAO"),
+        _bar(MONDAY + DAY, symbol="THYAO@XLON"),
+        _bar(MONDAY + DAY, interval="1h"),
+        _bar(MONDAY + DAY, asset_class=AssetClass.CRYPTO),
     )
-    assert len(provider.calls) == 1
-
-    daily = await stock_delta.stock_volume_delta(market, "NVDA", "1d", _time(), _time())
-    assert daily["bars"] == [_delta(_time(), -900, 2100, 6, _time(15, 40))]
-
-
-@pytest.mark.asyncio
-async def test_stock_volume_delta_reports_unavailable_without_fabricated_bars(monkeypatch):
-    monkeypatch.setattr(stock_delta, "now_ns", lambda: _time(16, 7) * NS_PER_SECOND)
-    provider = _Provider()
-    market = SimpleNamespace(cache=ResponseCache(), stock_chart=provider)
-    minute = await stock_delta.stock_volume_delta(
-        market, "NVDA", "1m", _time(14, 30), _time(15, 30)
-    )
-    assert minute["bars"] == []
-    assert minute["reason"] == "unsupported_interval"
-    expired = await stock_delta.stock_volume_delta(market, "NVDA", "1h", 1, 30)
-    assert expired["bars"] == []
-    assert expired["reason"] == "no_coverage"
-    assert provider.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stock_volume_delta_uses_provider_anchor_when_it_differs_from_calendar(monkeypatch):
-    monkeypatch.setattr(stock_delta, "now_ns", lambda: _time(8, 22) * NS_PER_SECOND)
-    provider = _Provider(session=(_time(6, 30), _time(15)))
-    market = SimpleNamespace(cache=ResponseCache(), stock_chart=provider)
-    response = await stock_delta.stock_volume_delta(
-        market, "THYAO@XIST", "1h", _time(6, 30), _time(7, 30)
-    )
+    response = await stock_volume_delta(market, SYMBOL, "1d", MONDAY, MONDAY + 2 * DAY)
+    assert response["source"] == "bist_archive"
+    assert response["method"] == "native_directional_volume"
+    assert response["reason"] is None
     assert response["bars"] == [
-        _delta(_time(6, 30), 200, 1000, 4, _time(7, 30)),
-        _delta(_time(7, 30), -1100, 1100, 2, _time(7, 40)),
+        {"time": MONDAY, "delta": -28, "volume": 100, "buyVolume": 36, "sellVolume": 64},
+        {
+            "time": MONDAY + 2 * DAY,
+            "delta": 100,
+            "volume": 100,
+            "buyVolume": 100,
+            "sellVolume": 0,
+        },
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("gap", [None, _time(14, 52)])
-async def test_precise_tail_uses_only_contiguous_native_one_minute_rows(monkeypatch, gap):
-    monkeypatch.setattr(stock_delta, "now_ns", lambda: (_time(15, 35) + 33) * NS_PER_SECOND)
-    provider = _Provider(fine_gap=gap)
-    market = SimpleNamespace(cache=ResponseCache(), stock_chart=provider)
-    quote = await stock_delta.stock_volume_delta(
-        market, "NVDA", "1h", _time(13), _time(15, 30), tail=True
+async def test_unclassified_invalid_and_non_native_rows_are_withheld(tmp_path):
+    bad_rows = (
+        {"buy_volume": None},
+        {"buy_volume": 10},
+        {"buy_volume": 50},
+        {"buy_volume": -1, "sell_volume": 101},
+        {"sell_volume": float("inf")},
+        {"prov": Provenance.SYNTHETIC, "prov_basis": "yahoo_1m_vap"},
+        {"prov_basis": "yahoo_1m_vap"},
     )
-    assert quote["lowerIntervals"] == ["1m"]
-    closed = [_delta(_time(14, 30), 0, 6000, 60, _time(15, 30), "1m")] if gap is None else []
-    assert quote["bars"] == [*closed, _delta(_time(15, 30), 100, 500, 5, _time(15, 35), "1m")]
-    assert len(provider.calls) == 1
-    assert provider.calls[0][1]["interval"] == "1m"
-    assert provider.calls[0][1]["period1"] == _time(14, 29)
+    market = await _archive(
+        tmp_path, *(_bar(MONDAY + index * DAY, **row) for index, row in enumerate(bad_rows))
+    )
+    response = await stock_volume_delta(market, SYMBOL, "1d", MONDAY, MONDAY + 8 * DAY)
+    assert response["source"] is None
+    assert response["bars"] == []
+    assert response["reason"] == "no_coverage"
 
 
-@pytest.mark.asyncio
-async def test_stale_partial_minute_data_does_not_replace_a_closed_parent(monkeypatch):
-    monkeypatch.setattr(stock_delta, "now_ns", lambda: _time(16, 31) * NS_PER_SECOND)
-    market = SimpleNamespace(cache=ResponseCache(), stock_chart=_Provider())
-    quote = await stock_delta.stock_volume_delta(
-        market, "NVDA", "1h", _time(14, 30), _time(15, 30), tail=True
+async def test_latest_unclassified_revision_does_not_resurrect_stale_volume(tmp_path):
+    market = await _archive(
+        tmp_path,
+        _bar(MONDAY),
+        _bar(MONDAY + DAY),
+        _bar(MONDAY, local_ts=(MONDAY + 2 * DAY) * NS_PER_SECOND, buy_volume=None),
     )
-    assert quote["bars"] == [_delta(_time(14, 30), 0, 6000, 60, _time(15, 30), "1m")]
+    response = await stock_volume_delta(market, SYMBOL, "1d", MONDAY, MONDAY + DAY)
+    assert response["reason"] is None
+    assert [bar["time"] for bar in response["bars"]] == [MONDAY + DAY]
+
+
+async def test_conflicting_revisions_at_the_same_observation_time_are_withheld(tmp_path):
+    market = await _archive(
+        tmp_path,
+        _bar(MONDAY),
+        _bar(MONDAY, buy_volume=20, sell_volume=80),
+        _bar(MONDAY + DAY),
+        _bar(MONDAY + DAY),
+    )
+    response = await stock_volume_delta(market, SYMBOL, "1d", MONDAY, MONDAY + DAY)
+    assert response["reason"] is None
+    assert [bar["time"] for bar in response["bars"]] == [MONDAY + DAY]
+
+
+async def test_legacy_side_fields_without_native_provenance_are_withheld(tmp_path):
+    partition = tmp_path / "source=legacy_archive" / "channel=ohlcv" / "date=2026-11-23"
+    partition.mkdir(parents=True)
+    pl.DataFrame(
+        {
+            "symbol": [SYMBOL],
+            "asset_class": ["equity"],
+            "interval": ["1d"],
+            "source_ts": [MONDAY * NS_PER_SECOND],
+            "local_ts": [(MONDAY + DAY) * NS_PER_SECOND],
+            "volume": [100.0],
+            "buy_volume": [60.0],
+            "sell_volume": [40.0],
+        }
+    ).write_parquet(partition / "part-0.parquet")
+    market = await _archive(tmp_path)
+    response = await stock_volume_delta(market, SYMBOL, "1d", MONDAY, MONDAY)
+    assert response["source"] is None
+    assert response["bars"] == []
+    assert response["reason"] == "no_coverage"

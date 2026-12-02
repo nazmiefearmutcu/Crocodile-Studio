@@ -162,6 +162,20 @@ async def test_daily_session_and_quote_unit(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_daily_axis_dates_follow_exchange_holidays_without_adding_bars(monkeypatch):
+    payload = _chart("NVDA", "NMS", "USD", "1d", [_at(25, 14, 30)], [166], zone="America/New_York")
+    market, _ = _market(monkeypatch, _at(26, 19), {"NVDA": payload})
+
+    latest = await stocks.stock_bars(market, "NVDA", "1d", 10, None)
+    assert [bar["time"] for bar in latest["bars"]] == [_at(25, 0)]
+    assert latest["futureSessions"][:3] == [_at(25, 0), _at(27, 0), _at(30, 0)]
+    assert len(latest["futureSessions"]) <= 31
+
+    older = await stocks.stock_bars(market, "NVDA", "1d", 10, _at(26, 0))
+    assert "futureSessions" not in older
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("interval", ["1h", "1d"])
 async def test_current_native_bar_is_separate_from_history_and_quote_snapshot(
     monkeypatch, interval
@@ -226,6 +240,66 @@ async def test_current_native_bar_is_separate_from_history_and_quote_snapshot(
 
     older = await stocks.stock_bars(market, "NVDA", interval, 10, start, include_open=True)
     assert "openBar" not in older
+
+
+@pytest.mark.asyncio
+async def test_extended_us_history_and_half_day_boundary_preserve_source(monkeypatch):
+    pre_start, opened = _at(27, 9), _at(27, 14, 30)
+    close, post_end = _at(27, 18), _at(27, 22)
+    overnight = _at(27, 8)
+    pre_bar, last_regular = _at(27, 14), _at(27, 17, 30)
+    quote_time = close - 1
+    payload = _chart(
+        "NVDA", "NMS", "USD", "60m", [pre_bar, opened, last_regular, close, quote_time],
+        [101, 102, 103, 104, 105], zone="America/New_York",
+    )
+    result = payload["chart"]["result"][0]
+    periods = {
+        "pre": {"start": pre_start, "end": opened},
+        "regular": {"start": opened, "end": close},
+        "post": {"start": close, "end": post_end},
+    }
+    result["meta"].update(
+        currentTradingPeriod=periods,
+        tradingPeriods={phase: [[period]] for phase, period in periods.items()},
+        regularMarketTime=quote_time,
+    )
+    result["indicators"]["quote"][0]["volume"] = [0, 25, 12, 0, 0]
+    market, client = _market(monkeypatch, close + 5 * 60, {"NVDA": payload})
+    market.session = object()
+    requests = []
+
+    async def fake_overnight(session, symbol, interval, start, end):
+        requests.append((session, symbol, interval, start, end))
+        bar = dict(time=overnight, session="overnight", source="alpaca_boats", closed=True,
+                   open=100, high=100, low=100, close=100, volume=20)
+        return stocks.OvernightBars([bar], "available", 900)
+
+    monkeypatch.setattr(stocks, "overnight_bars", fake_overnight)
+    page = await stocks.stock_bars(market, "NVDA", "1h", 10, None, include_open=True, extended=True)
+    assert client.calls[0][1]["include_prepost"] is True
+    assert page["sessionCoverage"] == {
+        "extended": True,
+        "overnight": "available",
+        "overnightDelaySeconds": 900,
+        "timeZone": "America/New_York",
+    }
+    assert page["feed"]["id"] == "yahoo_chart:extended"
+    assert [(bar["time"], bar["session"]) for bar in page["bars"]] == [
+        (overnight, "overnight"), (pre_bar, "pre"), (opened, "regular"), (last_regular, "regular"),
+    ]
+    assert page["bars"][0]["source"] == "alpaca_boats"
+    assert page["bars"][1]["volume"] is None
+    assert page["openBar"]["session"] == "post"
+    assert page["openBar"]["startTime"] == close
+    assert page["openBar"]["endTime"] == close + 3600
+    assert page["openBar"]["sourceTimeNs"] == str(close * SECOND)
+
+    plain = await stocks.stock_bars(market, "NVDA", "1h", 10, None, include_open=True)
+    assert "sessionCoverage" not in plain
+    assert plain["feed"]["id"] == "yahoo_chart:regular"
+    assert client.calls[-1][1]["include_prepost"] is False
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio
@@ -492,3 +566,329 @@ async def test_options_board_uses_provider_mark_unit_and_omits_contract_chart(mo
     assert row["currency"] == "BTC"
     assert row["priceType"] == "mark" and row["price"] == 0.02
     assert row["change"] is None and "chartSymbol" not in row
+
+
+@pytest.mark.asyncio
+async def test_closed_intraday_final_bar_reconciles_with_official_regular_close(monkeypatch):
+    reg_start, reg_end = _at(20, 14, 30), _at(20, 21)
+    payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1h",
+        [_at(20, 19, 30), _at(20, 20, 30)],
+        [149.1, 149.6],
+        end=reg_end,
+        zone="America/New_York",
+    )
+    meta = payload["chart"]["result"][0]["meta"]
+    meta["currentTradingPeriod"]["regular"] = {"start": reg_start, "end": reg_end}
+    meta.update(regularMarketTime=reg_end, regularMarketPrice=150.49)
+    market, _ = _market(monkeypatch, reg_end + 3600, {"NVDA": payload})
+
+    regular = await stocks.stock_bars(market, "NVDA", "1h", 10, None, include_open=True, extended=False)
+    assert "openBar" not in regular
+    assert regular["bars"][-1]["close"] == pytest.approx(150.49)
+    assert regular["bars"][-1]["high"] == pytest.approx(150.49)
+
+    market.session = None
+    extended = await stocks.stock_bars(market, "NVDA", "1h", 10, None, include_open=True, extended=True)
+    assert extended["bars"][-1]["close"] == pytest.approx(149.6)
+
+    daily_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1d",
+        [_at(19, 14, 30), reg_start],
+        [149.1, 150.49000549316406],
+        end=reg_end,
+        zone="America/New_York",
+    )
+    daily_meta = daily_payload["chart"]["result"][0]["meta"]
+    daily_meta["currentTradingPeriod"]["regular"] = {"start": reg_start, "end": reg_end}
+    daily_meta.update(regularMarketTime=reg_end, regularMarketPrice=150.49)
+    daily_market, _ = _market(monkeypatch, reg_end + 3600, {"NVDA": daily_payload})
+    daily = await stocks.stock_bars(daily_market, "NVDA", "1d", 10, None, include_open=True, extended=False)
+    assert daily["bars"][-1]["close"] == 150.49
+
+
+@pytest.mark.asyncio
+async def test_stock_depth_scales_london_pence_and_handles_closed_fallback(monkeypatch):
+    from crocodile.equity.universal.live.model import LiveLevel, LiveListing, LiveSnapshot
+
+    class FakeLiveFeed:
+        def __init__(self, snapshots: dict[str, LiveSnapshot]) -> None:
+            self._snapshots = snapshots
+
+        async def identify(self, listing: LiveListing) -> LiveListing:
+            return listing
+
+        async def poll(self, listing: LiveListing) -> LiveSnapshot | None:
+            return self._snapshots.get(listing.symbol)
+
+    vod_snapshot = LiveSnapshot(
+        source="cboe_europe",
+        listing=LiveListing(mic="XLON", local_symbol="VOD"),
+        symbol_raw="VODl",
+        captured_ns=_at(20, 14, 0) * SECOND,
+        last=10390.0,
+        prev_close=10300.0,
+        volume=120_000.0,
+        bids=(LiveLevel(price=10380.0, size=500.0),),
+        asks=(LiveLevel(price=10400.0, size=400.0),),
+        currency="GBP",
+        price_scale=2,
+    )
+    closed_nvda = LiveSnapshot(
+        source="cboe_bzx",
+        listing=LiveListing(mic="XNAS", local_symbol="NVDA"),
+        symbol_raw="NVDA",
+        captured_ns=_at(20, 22, 0) * SECOND,
+        last=None,
+        prev_close=177.82,
+        volume=0.0,
+        bids=(),
+        asks=(),
+        currency="USD",
+        price_scale=0,
+    )
+    market, _ = _market(monkeypatch, _at(20, 14, 5), {})
+    market.live_feed = FakeLiveFeed({"VOD@XLON": vod_snapshot, "NVDA": closed_nvda})
+
+    vod = await stocks.stock_depth(market, "VOD@XLON")
+    assert vod["source"] == "cboe_europe"
+    assert vod["sourceLabel"] == "Cboe Europe"
+    assert vod["currency"] == "GBP"
+    assert vod["bids"] == [[103.8, 500.0]]
+    assert vod["asks"] == [[104.0, 400.0]]
+    assert vod["last"] == 103.9
+    assert vod["closed"] is False
+
+    nvda = await stocks.stock_depth(market, "NVDA")
+    assert nvda["source"] == "cboe_bzx"
+    assert nvda["bids"] == []
+    assert nvda["asks"] == []
+    assert nvda["last"] is None
+    assert nvda["lastKnown"] == 177.82
+    assert nvda["closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_stock_orderflow_uses_tick_rule_minute_prints_and_hk_code_normalization(monkeypatch):
+    listing = stocks._listing("700@XHKG")
+    assert listing is not None
+    assert listing.yahoo_symbol == "0700.HK"
+
+    payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1m",
+        [_at(20, 14, 30), _at(20, 14, 31), _at(20, 14, 32), _at(20, 14, 33)],
+        [150.0, 150.5, 150.5, 150.25],
+        end=_at(20, 21, 0),
+        zone="America/New_York",
+    )
+    market, _ = _market(monkeypatch, _at(20, 14, 40), {"NVDA": payload})
+    flow = await stocks.stock_orderflow(market, "NVDA")
+    assert flow["derived"] is True
+    assert flow["basis"] == "minute_bar_print"
+    assert flow["currency"] == "USD"
+    assert [trade["side"] for trade in flow["trades"]] == ["unknown", "buy", "buy", "sell"]
+
+
+@pytest.mark.asyncio
+async def test_rolled_over_next_day_session_reconciles_prior_close_across_intervals(monkeypatch):
+    fri_open = _at(27, 14, 30)
+    fri_close = _at(27, 18, 0)
+    mon_open = int(datetime(2026, 11, 30, 14, 30, tzinfo=UTC).timestamp())
+    mon_close = int(datetime(2026, 11, 30, 21, 0, tzinfo=UTC).timestamp())
+    mon_morning = int(datetime(2026, 11, 30, 6, 55, tzinfo=UTC).timestamp())
+
+    hourly_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1h",
+        [_at(27, 16, 30), fri_close],
+        [149.35, 149.60],
+        end=mon_close,
+        zone="America/New_York",
+    )
+    hourly_meta = hourly_payload["chart"]["result"][0]["meta"]
+    hourly_meta["currentTradingPeriod"]["regular"] = {"start": mon_open, "end": mon_close}
+    hourly_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
+
+    minute_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1m",
+        [_at(27, 17, 59), fri_close],
+        [150.62, 150.49000549316406],
+        end=mon_close,
+        zone="America/New_York",
+    )
+    minute_meta = minute_payload["chart"]["result"][0]["meta"]
+    minute_meta["currentTradingPeriod"]["regular"] = {"start": mon_open, "end": mon_close}
+    minute_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
+
+    daily_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1d",
+        [_at(25, 14, 30), fri_open],
+        [149.30, 150.49000549316406],
+        end=mon_close,
+        zone="America/New_York",
+    )
+    daily_meta = daily_payload["chart"]["result"][0]["meta"]
+    daily_meta["currentTradingPeriod"]["regular"] = {"start": mon_open, "end": mon_close}
+    daily_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
+
+    class IntervalChartProvider(ChartProvider):
+        async def fetch_chart(self, symbol, **kwargs):
+            self.calls.append((symbol, kwargs))
+            return 200, self.payloads[kwargs["interval"]]
+
+    client = IntervalChartProvider({"1h": hourly_payload, "1m": minute_payload, "1d": daily_payload})
+    market = SimpleNamespace(cache=ResponseCache(), stock_chart=client)
+    monkeypatch.setattr(stocks, "now_ns", lambda: mon_morning * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: client)
+
+    for iv in ("1h", "1m", "1d"):
+        page = await stocks.stock_bars(market, "NVDA", iv, 10, None, include_open=True, extended=False)
+        assert "openBar" not in page
+        assert page["bars"][-1]["close"] == 150.49
+
+    # Active in-session bars must never be overwritten before the regular session closes.
+    active_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1h",
+        [_at(27, 16, 30), fri_close],
+        [149.35, 149.60],
+        end=_at(27, 21, 0),
+        zone="America/New_York",
+    )
+    active_meta = active_payload["chart"]["result"][0]["meta"]
+    active_meta["currentTradingPeriod"]["regular"] = {"start": fri_open, "end": _at(27, 21, 0)}
+    active_meta.update(regularMarketTime=_at(27, 19, 10), regularMarketPrice=151.25)
+    active_market, _ = _market(monkeypatch, _at(27, 19, 15), {"NVDA": active_payload})
+    active_hourly = await stocks.stock_bars(
+        active_market, "NVDA", "1h", 10, None, include_open=True, extended=False
+    )
+    assert active_hourly["bars"][-1]["close"] == pytest.approx(149.60)
+
+
+@pytest.mark.asyncio
+async def test_daily_extended_matches_intraday_premarket_and_postmarket(monkeypatch):
+    fri_open = _at(27, 14, 30)
+    fri_close = _at(27, 18, 0)
+    fri_post_end = _at(27, 22, 0)
+    mon_pre_start = int(datetime(2026, 11, 30, 9, 0, tzinfo=UTC).timestamp())
+    mon_open = int(datetime(2026, 11, 30, 14, 30, tzinfo=UTC).timestamp())
+    mon_close = int(datetime(2026, 11, 30, 21, 0, tzinfo=UTC).timestamp())
+    mon_post_end = int(datetime(2026, 12, 1, 1, 0, tzinfo=UTC).timestamp())
+
+    daily_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1d",
+        [_at(25, 14, 30), fri_open],
+        [149.30, 150.49],
+        end=mon_close,
+        zone="America/New_York",
+    )
+    daily_meta = daily_payload["chart"]["result"][0]["meta"]
+    daily_meta["currentTradingPeriod"]["regular"] = {"start": mon_open, "end": mon_close}
+    daily_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
+
+    # Case 1: Live Monday pre-market on 1m extended -> 1d extended gets Monday openBar at 147.32
+    pre_observed = int(datetime(2026, 11, 30, 12, 31, tzinfo=UTC).timestamp())
+    pre_1m = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1m",
+        [_at(27, 17, 59), mon_pre_start, pre_observed - 60],
+        [150.49, 148.0, 147.32],
+        end=mon_close,
+        zone="America/New_York",
+    )
+    pre_meta = pre_1m["chart"]["result"][0]["meta"]
+    pre_meta["currentTradingPeriod"] = {
+        "pre": {"start": mon_pre_start, "end": mon_open},
+        "regular": {"start": mon_open, "end": mon_close},
+        "post": {"start": mon_close, "end": mon_post_end},
+    }
+    pre_meta["tradingPeriods"] = {
+        "pre": [[{"start": _at(27, 9, 0), "end": fri_open}], [{"start": mon_pre_start, "end": mon_open}]],
+        "regular": [[{"start": fri_open, "end": fri_close}], [{"start": mon_open, "end": mon_close}]],
+        "post": [[{"start": fri_close, "end": fri_post_end}], [{"start": mon_close, "end": mon_post_end}]],
+    }
+    pre_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
+
+    class ExtProvider(ChartProvider):
+        async def fetch_chart(self, symbol, **kwargs):
+            self.calls.append((symbol, kwargs))
+            return 200, self.payloads[kwargs["interval"]]
+
+    pre_client = ExtProvider({"1d": daily_payload, "1m": pre_1m})
+    pre_market = SimpleNamespace(cache=ResponseCache(), stock_chart=pre_client, session=None)
+    monkeypatch.setattr(stocks, "now_ns", lambda: pre_observed * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: pre_client)
+
+    daily_reg = await stocks.stock_bars(
+        pre_market, "NVDA", "1d", 10, None, include_open=True, extended=False
+    )
+    assert "openBar" not in daily_reg
+    assert daily_reg["bars"][-1]["close"] == 150.49
+
+    daily_ext = await stocks.stock_bars(
+        pre_market, "NVDA", "1d", 10, None, include_open=True, extended=True
+    )
+    assert daily_ext["openBar"]["session"] == "pre"
+    assert daily_ext["openBar"]["close"] == 147.32
+    assert daily_ext["bars"][-1]["close"] == 150.49
+
+    # Case 2: Same-day Friday post-market -> updates Friday daily close to 149.80
+    post_observed = _at(27, 21, 5)
+    post_1m = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1m",
+        [_at(27, 17, 59), _at(27, 20, 58), _at(27, 20, 59)],
+        [150.49, 149.75, 149.80],
+        end=mon_close,
+        zone="America/New_York",
+    )
+    post_meta = post_1m["chart"]["result"][0]["meta"]
+    post_meta["currentTradingPeriod"] = {
+        "pre": {"start": _at(27, 9, 0), "end": fri_open},
+        "regular": {"start": fri_open, "end": fri_close},
+        "post": {"start": fri_close, "end": fri_post_end},
+    }
+    post_meta["tradingPeriods"] = {
+        "pre": [[{"start": _at(27, 9, 0), "end": fri_open}]],
+        "regular": [[{"start": fri_open, "end": fri_close}]],
+        "post": [[{"start": fri_close, "end": fri_post_end}]],
+    }
+    post_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
+
+    post_client = ExtProvider({"1d": daily_payload, "1m": post_1m})
+    post_market = SimpleNamespace(cache=ResponseCache(), stock_chart=post_client, session=None)
+    monkeypatch.setattr(stocks, "now_ns", lambda: post_observed * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: post_client)
+
+    daily_post_ext = await stocks.stock_bars(
+        post_market, "NVDA", "1d", 10, None, include_open=True, extended=True
+    )
+    assert "openBar" not in daily_post_ext
+    assert daily_post_ext["bars"][-1]["session"] == "post"
+    assert daily_post_ext["bars"][-1]["close"] == 149.80

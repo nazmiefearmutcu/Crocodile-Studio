@@ -29,6 +29,7 @@ from crocodile.core.schema.enums import Channel
 from crocodile.core.util.time import now_ns
 from crocodile.crypto.exchanges.binance.backfill import parse_aggtrades_page, parse_klines_page
 from crocodile.crypto.exchanges.binance.book import parse_rest_depth_snapshot
+from crocodile.equity.universal.live.feed import LiveFeed
 from crocodile.equity.universal.yahoo_chart import YahooChartClient
 
 if __package__:
@@ -216,12 +217,14 @@ class MarketData:
         self.data_dir = data_dir
         self.cache = ResponseCache()
         self.stock_chart = YahooChartClient()
+        self.live_feed = LiveFeed()
         self._spot_cooldown = 0.0
         self._catalog_cooldown = 0.0
 
     async def close(self) -> None:
         await self.cache.close()
         await self.stock_chart.close()
+        await self.live_feed.close()
 
     async def _get(self, endpoint: str, params: dict[str, str | int]) -> Any:
         delay = math.ceil(self._spot_cooldown - monotonic())
@@ -256,7 +259,7 @@ class MarketData:
             raise ApiError(502, "upstream_error", "Binance bağlantısı kurulamadı.") from exc
 
     async def _spot_catalog(self) -> dict[str, Symbol]:
-        return await self.cache.get(("spot-catalog",), 600, self._load_spot_catalog)
+        return await self.cache.get(("spot-catalog",), 1800, self._load_spot_catalog)
 
     async def _load_spot_catalog(self) -> dict[str, Symbol]:
         data = await self._get(
@@ -295,8 +298,8 @@ class MarketData:
         catalog = WATCHLIST
         if monotonic() >= self._catalog_cooldown:
             try:
-                catalog = tuple((await self._spot_catalog()).values())
-            except ApiError:
+                catalog = tuple((await asyncio.wait_for(self._spot_catalog(), timeout=3.0)).values())
+            except (ApiError, TimeoutError):
                 self._catalog_cooldown = monotonic() + 20
         matches = [
             symbol

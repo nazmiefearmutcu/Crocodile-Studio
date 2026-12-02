@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AreaSeries, ColorType, createChart, type IChartApi, type ISeriesApi, type Time, type UTCTimestamp } from 'lightweight-charts';
+import { AreaSeries, ColorType, LineStyle, createChart, type IChartApi, type ISeriesApi, type Time, type UTCTimestamp } from 'lightweight-charts';
 import { Activity, ArrowDownUp, BarChartHorizontal, Download, Grid3X3, Search } from 'lucide-react';
 import { amount, download, intervalLabel, price, seconds, shortSymbol, timestamp, tone, useRequest, type Bar, type BarPage, type Interval, type Mode } from './data';
 import { LiveCandles, millisecondTime, useMarketFeed } from './live-feed';
@@ -20,7 +20,9 @@ type Flow = {
   levels: Level[]; bars: FlowBar[];
 };
 type View = 'footprint' | 'profile' | 'tpo';
-type Trade = { id: string; time: number; amount: number; price: number; side: 'buy' | 'sell' };
+type TradeSide = 'buy' | 'sell' | 'unknown';
+type Trade = { id: string; time: number; amount: number; price: number; side: TradeSide };
+const noTrades = new Map<string, Trade>();
 
 function archiveUrl(symbol: string, settings: FlowOptions, minutes: number, interval: Interval) {
   if (!symbol) return null;
@@ -32,14 +34,25 @@ function archiveUrl(symbol: string, settings: FlowOptions, minutes: number, inte
 
 const noBars: Bar[] = [];
 
-function rollingFlow(symbol: string, seed: Trade[], observed: Map<string, Trade>, minutes: number, levelsCount: number, barSeconds: number): Flow | undefined {
+function rollingFlow(
+  symbol: string,
+  seed: Trade[],
+  observed: Map<string, Trade>,
+  minutes: number,
+  levelsCount: number,
+  barSeconds: number,
+  modeOverride: Mode = 'live',
+  sourceOverride = 'binance',
+  fullSession = false,
+): Flow | undefined {
   const trades = new Map(seed.map(trade => [trade.id, trade]));
   for (const [id, trade] of observed) trades.set(id, trade);
   const sorted = [...trades.values()].sort((a, b) => a.time - b.time).slice(-8000);
   const end = sorted.at(-1)?.time;
   if (end === undefined) return undefined;
-  const start = end - minutes * 60;
-  const recent = sorted.filter(trade => trade.time >= start);
+  const start = fullSession ? sorted[0].time : end - minutes * 60;
+  const recent = fullSession ? sorted : sorted.filter(trade => trade.time >= start);
+  if (!recent.length) return undefined;
   const low = Math.min(...recent.map(trade => trade.price));
   const high = Math.max(...recent.map(trade => trade.price));
   const step = (high - low) / levelsCount;
@@ -49,6 +62,7 @@ function rollingFlow(symbol: string, seed: Trade[], observed: Map<string, Trade>
   const bars = new Map<number, FlowBar>();
   const cells = new Map<number, Map<number, Cell>>();
   let cumulativeDelta = 0;
+  let unknownSideCount = 0;
   for (const trade of recent) {
     const time = Math.floor(trade.time / barSeconds) * barSeconds;
     const index = step ? Math.min(levels.length - 1, Math.floor((trade.price - low) / step)) : 0;
@@ -65,20 +79,23 @@ function rollingFlow(symbol: string, seed: Trade[], observed: Map<string, Trade>
       bar.cells.push(cell);
     }
     const cell = bucket.get(index)!;
-    cell[trade.side] += trade.amount;
+    const side: TradeSide = trade.side === 'buy' || trade.side === 'sell' ? trade.side : 'unknown';
+    if (side === 'unknown') unknownSideCount++;
+    cell[side] += trade.amount;
     cell.trades++;
-    bar[trade.side] += trade.amount;
+    bar[side] += trade.amount;
     bar.trades++;
     bar.volume += trade.amount;
     bar.high = Math.max(bar.high, trade.price);
     bar.low = Math.min(bar.low, trade.price);
     bar.close = trade.price;
     bar.delta = bar.buy - bar.sell;
-    cumulativeDelta += trade.side === 'buy' ? trade.amount : -trade.amount;
+    if (side === 'buy') cumulativeDelta += trade.amount;
+    else if (side === 'sell') cumulativeDelta -= trade.amount;
     bar.cumulativeDelta = cumulativeDelta;
   }
-  return { symbol, source: 'binance', mode: 'live', start, end, firstAt: recent[0].time, lastAt: end,
-    tradeCount: recent.length, unknownSideCount: 0, coverage: 'rolling', barSeconds, levels, bars: [...bars.values()] };
+  return { symbol, source: sourceOverride, mode: modeOverride, start, end, firstAt: recent[0].time, lastAt: end,
+    tradeCount: recent.length, unknownSideCount, coverage: 'rolling', barSeconds, levels, bars: [...bars.values()] };
 }
 
 function binPrice(value: number) {
@@ -142,6 +159,7 @@ function DeltaChart({ bars, pickBar }: { bars: DeltaPoint[]; pickBar: (time: num
       lineColor: '#9babff', topColor: '#9aa8f650', bottomColor: '#9aa8f604', lineWidth: 2,
       pointMarkersVisible: markPoints, priceLineVisible: false, lastValueVisible: false,
     });
+    plot.current.createPriceLine({ price: 0, color: '#74859d88', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false });
     chart.subscribeClick(event => { if (typeof event.time === 'number') pickBar(event.time); });
     return () => { chart.remove(); api.current = null; plot.current = null; ready.current = false; };
   }, [pickBar, markPoints]);
@@ -194,16 +212,29 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
     while (recent.current.size > 8000) recent.current.delete(recent.current.keys().next().value!);
   });
   const seed = useRequest<{ trades: Trade[] }>(mode === 'live' && symbol ? `/api/orderflow?symbol=${encodeURIComponent(symbol)}` : null, 10000);
-  const archive = useRequest<Flow>(mode !== 'live' ? archiveUrl(symbol, settings, period.minutes, period.interval) : null);
+  const stockSeed = useRequest<{ source: string; sourceLabel?: string; trades: Trade[] }>(
+    mode === 'stock' && symbol ? `/api/orderflow?mode=stock&symbol=${encodeURIComponent(symbol)}` : null, 20000,
+  );
+  const archive = useRequest<Flow>(mode === 'lake' ? archiveUrl(symbol, settings, period.minutes, period.interval) : null);
   const rolling = useMemo(() => rollingFlow(symbol, seed.data?.trades ?? [], recent.current, period.minutes, settings.levels, step),
     [symbol, seed.data, period.minutes, settings.levels, step, stream.events]);
-  const data = mode === 'live' ? rolling : archive.data;
+  const stockFlow = useMemo(
+    () => mode === 'stock'
+      ? rollingFlow(symbol, stockSeed.data?.trades ?? [], noTrades, period.minutes, settings.levels, step, 'stock', stockSeed.data?.source ?? 'yahoo_chart', true)
+      : undefined,
+    [mode, symbol, stockSeed.data, period.minutes, settings.levels, step],
+  );
+  const data = mode === 'live' ? rolling : mode === 'stock' ? stockFlow : archive.data;
   const cumulative = useMemo(() => mode === 'live' && candleDelta(history, candles.current!.updates.tail(history.at(-1)), count, step),
     [mode, history, count, step, stream.events]);
   const deltaBars = mode === 'live' ? (cumulative || undefined)?.bars : data?.bars;
   const displayedDelta = deltaBars?.find(item => item.time === selected)?.cumulativeDelta
     ?? deltaBars?.filter(item => item.cumulativeDelta !== null).at(-1)?.cumulativeDelta;
-  const error = mode === 'live' ? series.error ?? (seed.error && !rolling ? seed.error : undefined) : archive.error;
+  const error = mode === 'live'
+    ? series.error ?? (seed.error && !rolling ? seed.error : undefined)
+    : mode === 'stock'
+      ? stockSeed.error
+      : archive.error;
   const bar = data?.bars.find(item => item.time === selected) ?? data?.bars.at(-1);
   const summary = useMemo(() => {
     const rows = data?.levels.map((_, index) => ({ index, buy: 0, sell: 0, unknown: 0, trades: 0, timeSlots: 0 })) ?? [];
@@ -248,13 +279,13 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
     {error && <div className="inline-error" role="alert">{error}</div>}
     {deltaBars?.some(item => item.cumulativeDelta != null)
       ? <DeltaChart key={period.minutes} bars={deltaBars} pickBar={setSelected} />
-      : symbol && <div className="empty">{series.loading || archive.loading ? 'Dönemin verileri yükleniyor…' : 'Bu dönem için delta verisi bulunamadı.'}</div>}
+      : symbol && <div className="empty">{series.loading || archive.loading || stockSeed.loading ? 'Dönemin verileri yükleniyor…' : 'Bu dönem için delta verisi bulunamadı.'}</div>}
     {cumulative && <div className="flow-coverage">
       <span>{timestamp(cumulative.bars[0]?.time)} – {timestamp(cumulative.bars.at(-1)?.time)}</span>
       <span>{cumulative.missing ? `${cumulative.missing} mumda hacim verisi yok` : `${cumulative.bars.length} mum · ${intervalLabel[period.interval]}/mum`}</span>
       {stream.last && <span className="market-pulse"><i /> Son işlem {millisecondTime(stream.last.time)}</span>}
     </div>}
-    {!data && seed.loading && <div className="empty"><span className="spinner" /> İşlem kayıtları okunuyor…</div>}
+    {!data && (seed.loading || stockSeed.loading) && <div className="empty"><span className="spinner" /> İşlem kayıtları okunuyor…</div>}
     {!symbol && <div className="empty"><ArrowDownUp size={25} /> Emir akışı için bir sembol seç.</div>}
     {data && <>
       <div className="flow-coverage" role="status">
@@ -262,6 +293,8 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
           {stream.state === 'live' ? <><i /> Canlı akış</> : 'Anlık görüntü · Akış bekleniyor'}
         </strong><span>Kademe kayıtları {timestamp(data.firstAt)} itibarıyla</span>
           <span>Son işlem {data.lastAt == null ? '—' : millisecondTime(data.lastAt * 1000)}</span></>
+          : mode === 'stock' ? <><strong>{stockSeed.data?.sourceLabel ?? 'Türetilmiş akış · 1 dk bar (tick kuralı)'}</strong>
+            <span>{timestamp(data.firstAt)} – {timestamp(data.lastAt)}</span></>
           : <><strong>Arşiv kayıtları</strong><span>{timestamp(data.firstAt)} – {timestamp(data.lastAt)}</span></>}
       </div>
       {!data.tradeCount ? <div className="empty">Bu aralıkta işlem kaydı bulunamadı.</div> : <>

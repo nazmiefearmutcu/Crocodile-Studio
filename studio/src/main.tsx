@@ -8,7 +8,7 @@ import {
   cancelChartWarmup, percent, price, scheduleChartWarmup, shortSymbol, stockIntervals, timestamp, tone, useRequest, useStored, writeRequest,
   type AlertRule, type AlertState, type Drawing, type Health, type Interval, type Mode, type Overview, type SymbolInfo,
 } from './data';
-import { WorkspacePane, type Slot } from './Workspace';
+import { WorkspacePane, isLegacyDrawingKey, LiveClock, type Slot } from './Workspace';
 import { Market } from './Market';
 import { defaultFlowOptions } from './flow-options';
 import { Settings, type SourcePreference } from './Settings';
@@ -49,38 +49,63 @@ function SymbolDialog({ preference, watch, onSelect, onPin, close }: {
   const [filter, setFilter] = useState('');
   useEffect(() => { dialog.current?.showModal(); }, []);
   useEffect(() => {
-    const timer = window.setTimeout(() => setFilter(query.trim()), 260);
+    const timer = window.setTimeout(() => setFilter(query.trim()), 120);
     return () => window.clearTimeout(timer);
   }, [query]);
   const lookup = (mode: Mode) => preference === 'auto' || preference === mode
     ? `/api/symbols?mode=${mode}&q=${encodeURIComponent(filter)}` : null;
-  const spot = useRequest<{ symbols: SymbolInfo[] }>(lookup('live'));
-  const equity = useRequest<{ symbols: SymbolInfo[] }>(lookup('stock'));
-  const saved = useRequest<{ symbols: SymbolInfo[] }>(lookup('lake'));
+  const spot = useRequest<{ symbols: SymbolInfo[] }>(lookup('live'), 0, true);
+  const equity = useRequest<{ symbols: SymbolInfo[] }>(lookup('stock'), 0, true);
+  const saved = useRequest<{ symbols: SymbolInfo[] }>(lookup('lake'), 0, true);
   const sources = [[spot, 'live'], [equity, 'stock'], [saved, 'lake']] as const;
   const combined = new Map<string, SymbolInfo & { mode: Mode }>();
   for (const [request, mode] of sources) for (const info of request.data?.symbols.slice(0, filter ? 30 : 14) ?? []) {
     if (!combined.has(info.id)) combined.set(info.id, { ...info, mode });
   }
   const search = query.trim().toUpperCase();
-  const exact = (item: SymbolInfo) => [item.label, item.id, shortSymbol(item.id)].some(value => value.toUpperCase() === search);
   const filtering = query.trim() !== filter;
-  const results = [...combined.values()].filter(item => !filtering ||
-    [item.label, item.id, item.name ?? ''].some(value => value.toUpperCase().includes(search)));
-  if (search) results.sort((a, b) => Number(exact(b)) - Number(exact(a)));
+  const matchesQuery = (item: SymbolInfo) => !search || [item.label, item.id, shortSymbol(item.id), item.name ?? '', item.exchange]
+    .some(value => value.toUpperCase().includes(search));
+  const rank = (item: SymbolInfo & { mode: Mode }) => {
+    if (!search) return 0;
+    const label = item.label.toUpperCase();
+    const short = shortSymbol(item.id, item.label).toUpperCase();
+    const base = short.split('/')[0];
+    const name = (item.name ?? '').toUpperCase();
+    const id = item.id.toUpperCase();
+    if (label === search || short === search || id === search || base === search) return 0;
+    if (name === search) return 1;
+    if (label.startsWith(search) || short.startsWith(search) || base.startsWith(search)) return 2;
+    if (name.startsWith(search)) return 3;
+    return 4;
+  };
+  const modePriority = (m: Mode) => m === 'stock' ? 0 : m === 'live' ? 1 : 2;
+  const results = [...combined.values()].filter(matchesQuery);
+  if (search) {
+    results.sort((a, b) => rank(a) - rank(b) || a.label.length - b.label.length || modePriority(a.mode) - modePriority(b.mode));
+  }
   const loading = sources.some(([request]) => request.loading);
-  return <dialog ref={dialog} onCancel={close} className="dialog">
+  return <dialog ref={dialog} onCancel={close} className="dialog" onClick={event => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (event.target === event.currentTarget &&
+      (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) {
+      close();
+    }
+  }}>
     <div className="dialog-title"><h2>Sembol seç</h2>
       <button className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
     <label className="search-field dialog-search"><Search size={18} />
-      <input autoFocus placeholder="Sembol ara" aria-label="Sembol sorgusu" value={query} onChange={event => setQuery(event.target.value)}
+      <input autoFocus spellCheck={false} autoComplete="off" placeholder="Sembol ara" aria-label="Sembol sorgusu" value={query} onChange={event => setQuery(event.target.value)}
         onKeyDown={event => { const first = results[0]; if (event.key === 'Enter' && first) onSelect(first.id, first.mode); }} />
     </label>
     <div className="dialog-list">
       {loading && !results.length && <div className="empty">Semboller aranıyor…</div>}
       {!loading && !filtering && !results.length && <div className="empty">Eşleşen sembol bulunamadı.</div>}
       {results.map(symbol => <div className="dialog-row" key={symbol.id}>
-        <button onClick={() => onSelect(symbol.id, symbol.mode)} title={symbol.name}><strong>{shortSymbol(symbol.id, symbol.label)}</strong><span>{symbol.exchange} {symbol.currency}</span></button>
+        <button onClick={() => onSelect(symbol.id, symbol.mode)} title={symbol.name}>
+          <span className="dialog-symbol-main"><strong>{shortSymbol(symbol.id, symbol.label)}</strong>{symbol.name && <small>{symbol.name}</small>}</span>
+          <span>{symbol.exchange} {symbol.currency}</span>
+        </button>
         <button className={watch.includes(symbol.id) ? 'tool starred' : 'tool'} onClick={() => onPin(symbol.id, symbol.mode)} aria-pressed={watch.includes(symbol.id)}
           aria-label={`${shortSymbol(symbol.id)} favori`}><Star size={16} /></button>
       </div>)}
@@ -139,6 +164,31 @@ function App() {
     return () => window.removeEventListener('keydown', shortcut);
   }, []);
   useEffect(() => {
+    const selector = 'details.study-menu[open], details.chart-menu[open], details.preset-menu[open], details.strategy-download[open]';
+    function outside(event: PointerEvent) {
+      const target = event.target as Node | null;
+      for (const detail of document.querySelectorAll<HTMLDetailsElement>(selector)) {
+        if (!target || !detail.contains(target)) detail.open = false;
+      }
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if ((event.target as HTMLElement | null)?.closest('dialog[open]')) return;
+      for (const detail of document.querySelectorAll<HTMLDetailsElement>(selector)) detail.open = false;
+    }
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('keydown', escape);
+    };
+  }, []);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 6000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+  useEffect(() => {
     if (!alerts.data) return;
     const after = alerts.data.events[0];
     if (latestEvent.current !== undefined && after && after.id > latestEvent.current) {
@@ -166,14 +216,14 @@ function App() {
     const setter = targetMode === 'live' ? setLiveWatch : targetMode === 'stock' ? setStockWatch : setLakeWatch;
     setter(values => values.includes(symbol) ? values.filter(value => value !== symbol) : [...values, symbol]);
   }
-  function openSymbol(symbol: string, targetMode = mode, leaveView = false) {
+  function openSymbol(symbol: string, targetMode = mode, leaveView = false, requestedInterval?: Interval) {
     const setter = slotSetters[targetMode];
     const index = targetMode === mode ? active : 0;
     if (targetMode !== mode) { setMode(targetMode); setActive(0); }
     setter(values => {
       const next = [...values];
       const safeIndex = Math.min(index, values.length);
-      const preferred = values[safeIndex]?.interval;
+      const preferred = requestedInterval ?? values[safeIndex]?.interval;
       next[safeIndex] = { symbol, interval: preferredInterval(targetMode, symbol, preferred) };
       return next;
     });
@@ -277,7 +327,9 @@ function App() {
           })}
         </div>
         <div className="rail-foot"><span className="rail-foot-label"><Database size={14} /> Crocodile {health.data?.version ?? ''}</span>
-          <span>{mode === 'lake' ? 'Yerel kayıtlar' : `Güncelleme ${timestamp(market.data?.observedAt, true)}`}</span></div>
+          {mode === 'lake' ? <span>Yerel kayıtlar</span>
+            : mode === 'stock' ? <LiveClock label="Saat" />
+            : <span>Güncelleme {timestamp(market.data?.observedAt, true)}</span>}</div>
       </aside>
       <main className={page === 'chart' ? 'main chart-main' : 'main'}>
         {notice && <div className="notice" role="status">{notice}<button className="tool" aria-label="Bildirimi kapat" onClick={() => setNotice('')}><X size={17} /></button></div>}
@@ -319,14 +371,23 @@ function App() {
               clearDrag();
             }}>
             {slots.slice(0, layout).map((slot, index) => <WorkspacePane key={`${mode}:${index}:${slot.symbol}:${slot.interval}`}
-              index={index} dropTarget={layout > 1 && dropIndex === index} slot={slot} mode={mode} equityLive={health.data?.equityLive}
+              index={index} dropTarget={layout > 1 && dropIndex === index} slot={slot} mode={mode}
+              equityLive={health.data?.equityLive} stockStream={health.data?.stockStream}
               active={active === index} layout={layout} market={mode === 'live' ? quotes.get(slot.symbol) : undefined}
               watch={watch} setInterval={interval => changeInterval(index, interval)} activate={() => setActive(index)}
               pin={() => pin(slot.symbol)} alert={intent => { setActive(index); setQuickAlert(intent); }}
+              openBistArchive={() => { setCategory('archive'); setPage('market'); }}
               alertPrices={alerts.data?.rules.filter(rule => rule.enabled && rule.mode === mode && rule.symbol === slot.symbol &&
                 rule.conditions.length === 1 && rule.conditions[0].field === 'close' && typeof rule.conditions[0].target === 'number')
                 .map(rule => rule.conditions[0].target as number)}
-              drawingMap={drawingMap} setDrawings={(key, drawings) => setDrawingMap(values => ({ ...values, [key]: drawings }))} />)}
+              drawingMap={drawingMap} setDrawings={(key, drawings) => setDrawingMap(values => {
+                const next: Record<string, Drawing[]> = {};
+                for (const [entryKey, list] of Object.entries(values)) {
+                  if (!isLegacyDrawingKey(entryKey, key)) next[entryKey] = list;
+                }
+                next[key] = drawings;
+                return next;
+              })} />)}
             {dragged && layout === 1 && <div className={`new-pane-target${dropIndex === 1 ? ' over' : ''}`}>
               <Grid2X2 size={23} /> <span>{shortSymbol(dragged)} için ikinci grafik</span>
             </div>}
@@ -339,7 +400,9 @@ function App() {
             <button className={category === value ? 'quiet-button selected' : 'quiet-button'} key={value}
               onClick={() => setCategory(value)} aria-pressed={category === value}>{label}</button>)}</div>
           {category === 'crypto' ? <Market overview={market.data} error={market.error} onOpen={symbol => openSymbol(symbol, 'live', true)} onPin={symbol => pin(symbol, 'live')} watch={liveWatch} />
-            : category === 'archive' ? <Archive /> : <Assets key={category} category={category} onOpen={symbol => openSymbol(symbol, 'stock', true)} />}
+            : category === 'archive' ? <Archive bistSymbol={mode === 'stock' && current?.symbol.endsWith('@XIST') ? current.symbol : undefined}
+              onOpenBist={symbol => openSymbol(symbol, 'stock', true, '1d')} />
+              : <Assets key={category} category={category} onOpen={symbol => openSymbol(symbol, 'stock', true)} />}
         </>}
         <Suspense fallback={<div role="status" className="empty"><span className="spinner" /> Açılıyor…</div>}>
         {page === 'flow' && <FlowLab key={`${mode}:${current?.symbol}`} mode={mode} symbol={current?.symbol ?? ''} settings={flowSettings}

@@ -114,8 +114,9 @@ function RuleEditor({ title, group, change }: { title: string; group: DraftGroup
 }
 
 export function Strategy({ mode, symbol, interval }: { mode: Mode; symbol: string; interval: Interval }) {
-  const [barInterval, setBarInterval] = useState(interval);
-  const [dates, setDates] = useState(() => recentPeriod(interval));
+  const initialInterval: Interval = mode === 'stock' && !stockIntervals.includes(interval) ? '1d' : interval;
+  const [barInterval, setBarInterval] = useState<Interval>(initialInterval);
+  const [dates, setDates] = useState(() => recentPeriod(initialInterval));
   const [choice, setChoice] = useState<Preset>('average');
   const [rules, setRules] = useState(() => presetRules('average'));
   const [values, setValues] = useState(defaults);

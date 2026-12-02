@@ -9,6 +9,16 @@
 .drawing-picker > .tool { position: relative; }
 .drawing-picker-arrow { position: absolute; right: 1px; bottom: 4px; }
 
+.drawing-quick-measures {
+  display: grid;
+  gap: 2px;
+  margin-block: 2px;
+  padding-block: 3px;
+  border-block: 1px solid var(--stroke);
+}
+
+.drawing-quick-measures > button { color: #9edacb; }
+
 .drawing-menu {
   position: absolute;
   z-index: 9;
@@ -16,18 +26,26 @@
   inset-inline-start: calc(100% + 9px);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 2px 5px;
-  width: min(350px, calc(100dvw - 66px));
-  max-height: min(420px, 56dvh);
+  gap: 6px 10px;
+  width: min(426px, calc(100dvw - 66px));
+  max-height: min(520px, max(130px, calc(100dvh - 165px)));
   overflow: auto;
-  padding: 5px;
+  overscroll-behavior: contain;
+  padding: 8px;
   border: 1px solid #39536b;
   border-radius: 7px;
   background: #17263b;
   box-shadow: 0 6px 20px #050a1266;
 }
 
-.drawing-menu [role="group"] > strong { display: block; padding: 7px 6px 3px; color: var(--soft); font-size: 11px; }
+.drawing-menu [role="group"] {
+  align-self: start;
+  min-width: 0;
+  padding-top: 4px;
+  border-top: 1px solid #2f4861;
+}
+
+.drawing-menu [role="group"] > strong { display: block; padding: 5px 6px 4px; color: #99d0c4; font-size: 11px; }
 .drawing-menu [role="group"] > button { width: 100%; }
 
 .drawing-menu button {
@@ -42,7 +60,7 @@
   font-size: 12px;
 }
 
-.drawing-menu button svg { color: #a9bfd7; }
+.drawing-menu button svg { flex: none; color: #a9bfd7; }
 .drawing-menu button:hover, .drawing-menu button[aria-pressed="true"] { background: #24403f; }
 .drawing-menu button[aria-pressed="true"] svg { color: var(--mint); }
 .drawing-tool-rule { width: 19px; height: 1px; margin: 4px 0; background: var(--stroke); }
@@ -85,8 +103,26 @@
 
 .drawing-tip strong { color: #efc87c; font-weight: 650; }
 .drawing-tip span { color: #c7d5e9; }
+.drawing-ruler-result strong { color: var(--mint); }
+.drawing-ruler-result span { font-variant-numeric: tabular-nums; }
+.drawing-ruler-finished { bottom: 34px; z-index: 3; }
+
+@media (max-width: 360px) {
+  .drawing-menu { grid-template-columns: minmax(0, 1fr); }
+}
 
 .drawing-inspector {
+  position: absolute;
+  z-index: 4;
+  inset-inline-start: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 16px);
+  min-width: 0;
+  background: #17263bf5;
+  border: 1px solid #39536b;
+  border-radius: 6px;
+  color: #deebfa;
+  font-size: 12px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -94,6 +130,12 @@
   padding: 4px;
   cursor: default;
 }
+
+.drawing-inspector-floating { bottom: 34px; }
+
+.chart-host.drawing-hover * { cursor: grab !important; }
+.chart-host.drawing-hover-anchor * { cursor: crosshair !important; }
+.chart-host.drawing-dragging * { cursor: grabbing !important; }
 
 .drawing-inspector select, .drawing-inspector input, .drawing-inspector button {
   min-height: 28px;

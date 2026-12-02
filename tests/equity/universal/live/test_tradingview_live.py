@@ -35,7 +35,7 @@ SAP = LiveListing(mic="XETR", local_symbol="SAP")
 DANGCEM = LiveListing(mic="XNSA", local_symbol="DANGCEM")
 LISTINGS = [THYAO, VOD, TOYOTA, SAP, DANGCEM]
 TICKERS = ["BIST:THYAO", "LSE:VOD", "TSE:7203", "XETR:SAP", "NSENG:DANGCEM"]
-NO_TABLE = LiveListing(mic="AQSE", local_symbol="ABC")
+NO_TABLE = LiveListing(mic="GSXL", local_symbol="ABC")
 
 _EXPECTED_COLUMNS = [
     "name",
@@ -389,3 +389,8 @@ def test_serves_follows_the_prefix_grammar() -> None:
 def test_tradingview_module_exports() -> None:
     assert tradingview.HOST == "scanner.tradingview.com"
     assert tradingview.SOURCE == "tradingview"
+
+
+@pytest.mark.parametrize("local", ["700", "0700", "00700"])
+def test_a_hong_kong_code_loses_its_leading_zeros_for_the_scanner(local: str) -> None:
+    assert ticker_of(LiveListing(mic="XHKG", local_symbol=local)) == "HKEX:700"

@@ -321,6 +321,7 @@ def parse_chart(
     through_session: date | None = None,
     window: tuple[int, int] | None = None,
     exchange_names: Mapping[str, frozenset[str]] | None = None,
+    intraday_end: Callable[[int], int] | None = None,
 ) -> ChartParse:
     """Parse one decoded chart payload into OHLCV records (and, for daily, corporate actions).
 
@@ -364,7 +365,8 @@ def parse_chart(
                 continue
             source_ts = daily_bar_ts_ns(session)
         else:
-            if ts + interval_s > captured_s:
+            end = intraday_end(ts) if intraday_end is not None else ts + interval_s
+            if end > captured_s:
                 dropped_incomplete += 1
                 continue
             source_ts = ts * _NS_PER_SECOND
@@ -581,22 +583,31 @@ class YahooChartClient:
         self._bucket = bucket
 
     async def fetch_chart(
-        self, yahoo_symbol: str, *, interval: str, period1: int, period2: int
+        self,
+        yahoo_symbol: str,
+        *,
+        interval: str,
+        period1: int,
+        period2: int,
+        include_prepost: bool = False,
     ) -> tuple[int, Mapping[str, Any] | None]:
         """One chart request. Returns (HTTP status, decoded payload), payload None on a 404."""
         bucket = self._bucket if self._bucket is not None else budget(SOURCE, HOST)
         await bucket.acquire()
+        params = (
+            ("period1", str(period1)),
+            ("period2", str(period2)),
+            ("interval", YAHOO_INTERVAL[interval]),
+            ("events", EVENTS_PARAM),
+            ("includeAdjustedClose", "true"),
+        )
+        if include_prepost:
+            params += (("includePrePost", "true"),)
         request = HttpRequest(
             source=SOURCE,
             method="GET",
             url=CHART_URL.format(symbol=quote(yahoo_symbol, safe="")),
-            params=(
-                ("period1", str(period1)),
-                ("period2", str(period2)),
-                ("interval", YAHOO_INTERVAL[interval]),
-                ("events", EVENTS_PARAM),
-                ("includeAdjustedClose", "true"),
-            ),
+            params=params,
         )
         response = await self._fetch(request)
         raise_if_unservable(response, source=SOURCE, expect="json")

@@ -13,7 +13,7 @@ class FeedIdentity(TypedDict):
     provider: str
     scope: str
     transport: FeedTransport
-    session: Literal["continuous", "regular", "unknown"]
+    session: Literal["continuous", "regular", "extended", "overnight", "unknown"]
     adjustment: FeedAdjustment
 
 
@@ -28,13 +28,19 @@ def binance_spot_feed(transport: FeedTransport) -> FeedIdentity:
     }
 
 
-def yahoo_chart_feed(adjustment: FeedAdjustment = "raw") -> FeedIdentity:
+def yahoo_chart_feed(
+    adjustment: FeedAdjustment = "raw",
+    *,
+    extended: bool = False,
+    transport: FeedTransport = "poll",
+) -> FeedIdentity:
+    session: Literal["regular", "extended"] = "extended" if extended else "regular"
     return {
-        "id": "yahoo_chart:regular",
+        "id": f"yahoo_chart:{session}",
         "provider": "yahoo_chart",
-        "scope": "regular",
-        "transport": "poll",
-        "session": "regular",
+        "scope": session,
+        "transport": transport,
+        "session": session,
         "adjustment": adjustment,
     }
 

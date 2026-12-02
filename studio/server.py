@@ -9,10 +9,16 @@ import json
 import logging
 import os
 import re
+import socket
+import sys
 import threading
+import urllib.error
+import urllib.request
 import webbrowser
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile
 
 import aiohttp
 import duckdb
@@ -24,28 +30,35 @@ from crocodile.core.store.catalog import Catalog
 
 if __package__:
     from .alert_service import MONITOR_SECONDS, AlertMonitor, AlertStore
+    from .bist_tradebook import TradebookError, import_tradebook
     from .equity_live import StudioEquityLive
     from .flow import LAKE_SECONDS, LIVE_SECONDS, MAX_LEVELS, historical_flow, latest_archive_flow
     from .live import StudioLive
     from .market import INTERVALS, PAGE_SIZE, ApiError, MarketData, _spot_pair
     from .stock_delta import stock_volume_delta
-    from .stocks import asset_board, stock_bars, stock_quote
+    from .stock_stream import StudioStockStream
+    from .stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
     from .strategy_data import run_strategy
 else:
     from alert_service import MONITOR_SECONDS, AlertMonitor, AlertStore
+    from bist_tradebook import TradebookError, import_tradebook
     from equity_live import StudioEquityLive
     from flow import LAKE_SECONDS, LIVE_SECONDS, MAX_LEVELS, historical_flow, latest_archive_flow
     from live import StudioLive
     from market import INTERVALS, PAGE_SIZE, ApiError, MarketData, _spot_pair
     from stock_delta import stock_volume_delta
-    from stocks import asset_board, stock_bars, stock_quote
+    from stock_stream import StudioStockStream
+    from stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
     from strategy_data import run_strategy
 
 log = logging.getLogger(__name__)
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
-DEFAULT_DIST = Path(__file__).resolve().parent / "dist"
-DEFAULT_STATE_DIR = DEFAULT_DIST.parent.parent / "studio-data"
+FROZEN = getattr(sys, "frozen", False)
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+USER_APP_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Crocodile Studio"
+DEFAULT_DIST = (BUNDLE_ROOT / "studio" / "dist") if FROZEN else (Path(__file__).resolve().parent / "dist")
+DEFAULT_STATE_DIR = (USER_APP_DIR / "studio-data") if FROZEN else (DEFAULT_DIST.parent.parent / "studio-data")
 MARKET = web.AppKey("market", MarketData)
 DATA_DIR = web.AppKey("data_dir", Path)
 DIST = web.AppKey("dist", Path)
@@ -53,7 +66,11 @@ STATE_DIR = web.AppKey("state_dir", Path)
 ALERTS = web.AppKey("alerts", AlertMonitor)
 LIVE = web.AppKey("live", StudioLive)
 EQUITY_LIVE = web.AppKey("equity_live", StudioEquityLive)
+STOCK_STREAM = web.AppKey("stock_stream", StudioStockStream)
 STRATEGY_SLOTS = web.AppKey("strategy_slots", asyncio.Semaphore)
+BIST_IMPORT_SLOT = web.AppKey("bist_import_slot", asyncio.Semaphore)
+BIST_IMPORT_LIMIT = 2 * 1024**3
+BIST_UPLOAD_CHUNK = 1024**2
 
 
 def _json(data: dict, *, status: int = 200, headers: dict[str, str] | None = None) -> web.Response:
@@ -140,28 +157,20 @@ async def _live_session(app: web.Application) -> AsyncIterator[None]:
     async with aiohttp.ClientSession(timeout=timeout) as session:
         live = StudioLive(session)
         equity = StudioEquityLive()
+        stock_stream = StudioStockStream(session)
         app[LIVE] = live
         app[EQUITY_LIVE] = equity
+        app[STOCK_STREAM] = stock_stream
         try:
             yield
         finally:
-            await asyncio.gather(live.close(), equity.close())
+            await asyncio.gather(live.close(), equity.close(), stock_stream.close())
 
 
-async def _stream(request: web.Request) -> web.WebSocketResponse:
-    if request.headers.get("Origin") not in (None, f"http://{request.host}"):
-        raise ApiError(403, "invalid_origin", "Akışı bu çalışma alanından aç.")
-    symbol = _symbol(request)
-    if request.query.get("mode") == "stock":
-        subscription = request.app[EQUITY_LIVE].subscribe(symbol)
-    else:
-        _spot_pair(symbol)
-        interval = request.query.get("interval")
-        if interval is not None and interval not in INTERVALS:
-            raise ApiError(400, "invalid_interval", "Geçerli bir mum aralığı seç.")
-        subscription = request.app[LIVE].subscribe(
-            symbol, interval, request.query.get("quotes") == "1"
-        )
+async def _pipe_socket(
+    request: web.Request,
+    subscription: AsyncIterator[asyncio.Queue[dict]],
+) -> web.WebSocketResponse:
     socket = web.WebSocketResponse(heartbeat=20, max_msg_size=1024)
     async with subscription as queue:
         await socket.prepare(request)
@@ -189,6 +198,33 @@ async def _stream(request: web.Request) -> web.WebSocketResponse:
             await asyncio.gather(*tasks, return_exceptions=True)
             await socket.close()
     return socket
+
+
+async def _stream(request: web.Request) -> web.WebSocketResponse:
+    if request.headers.get("Origin") not in (None, f"http://{request.host}"):
+        raise ApiError(403, "invalid_origin", "Akışı bu çalışma alanından aç.")
+    symbol = _symbol(request)
+    if request.query.get("mode") == "stock":
+        subscription = (
+            request.app[STOCK_STREAM].subscribe(symbol)
+            if request.query.get("provider") == "yahoo" or not request.app[EQUITY_LIVE].configured
+            else request.app[EQUITY_LIVE].subscribe(symbol)
+        )
+    else:
+        _spot_pair(symbol)
+        interval = request.query.get("interval")
+        if interval is not None and interval not in INTERVALS:
+            raise ApiError(400, "invalid_interval", "Geçerli bir mum aralığı seç.")
+        subscription = request.app[LIVE].subscribe(
+            symbol, interval, request.query.get("quotes") == "1"
+        )
+    return await _pipe_socket(request, subscription)
+
+
+async def _stock_stream(request: web.Request) -> web.WebSocketResponse:
+    if request.headers.get("Origin") not in (None, f"http://{request.host}"):
+        raise ApiError(403, "invalid_origin", "Akışı bu çalışma alanından aç.")
+    return await _pipe_socket(request, request.app[STOCK_STREAM].subscribe(_symbol(request)))
 
 
 async def _body(request: web.Request) -> object:
@@ -329,6 +365,7 @@ async def _health(request: web.Request) -> web.Response:
             "version": __version__,
             "lake": await request.app[MARKET].has_lake(),
             "equityLive": equity.feed if equity.configured else None,
+            "stockStream": "yahoo",
         }
     )
 
@@ -366,8 +403,12 @@ async def _bars(request: web.Request) -> web.Response:
         )
     )
     market = request.app[MARKET]
-    if mode == "stock" and cutoff is None and request.query.get("includeOpen") == "1":
-        return _json(await stock_bars(market, symbol, interval, limit, None, include_open=True))
+    if mode == "stock":
+        return _json(await stock_bars(
+            market, symbol, interval, limit, cutoff,
+            include_open=request.query.get("includeOpen") == "1",
+            extended=request.query.get("extended") == "1",
+        ))
     if mode == "live" and cutoff is None and request.query.get("reconcile") == "1":
         return _json(await market.bars(symbol, interval, limit, mode, None, reconcile=True))
     return _json(await market.bars(symbol, interval, limit, mode, cutoff))
@@ -387,10 +428,70 @@ async def _volume_delta(request: web.Request) -> web.Response:
     message = "Hacim deltası için geçerli bir tarih aralığı seçin."
     start = _integer(request.query.get("start", ""), 0, 9_223_372_037, "start", message)
     end = _integer(request.query.get("end", ""), start, 9_223_372_037, "end", message)
-    tail = request.query.get("tail") == "1"
     return _json(
-        await stock_volume_delta(request.app[MARKET], symbol, interval, start, end, tail=tail)
+        await stock_volume_delta(
+            request.app[MARKET], symbol, interval, start, end, state_dir=request.app[STATE_DIR]
+        )
     )
+
+
+async def _import_bist_delta(request: web.Request) -> web.Response:
+    if (
+        request.content_type != "application/octet-stream"
+        or request.headers.get("Content-Encoding", "identity").lower() != "identity"
+    ):
+        raise ApiError(415, "invalid_type", "BIST işlem defteri ZIP veya CSV dosyası seçin.")
+    symbol = _symbol(request).strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{1,20}(?:@XIST)?", symbol):
+        raise ApiError(400, "invalid_symbol", "Geçerli bir BIST pay sembolü girin.")
+    filename = request.query.get("filename", "")
+    if not re.fullmatch(r"PP_GUNICI?ISLEM\.M\.[0-9]{6}\.(zip|csv)", filename, re.IGNORECASE):
+        raise ApiError(
+            400, "invalid_filename", "BIST aylık işlem defteri ZIP veya CSV dosyası seçin."
+        )
+    limit_message = "İşlem defteri dosyası en fazla 2 GiB olabilir."
+    if request.content_length is not None and request.content_length > BIST_IMPORT_LIMIT:
+        raise ApiError(413, "bist_file_too_large", limit_message)
+
+    slot = request.app[BIST_IMPORT_SLOT]
+    if slot.locked():
+        raise ApiError(429, "bist_import_busy", "Önceki BIST dosyasının işlenmesini bekleyin.")
+    state_dir = request.app[STATE_DIR]
+    async with slot:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="bist-import-", dir=state_dir) as batch:
+            uploaded = Path(batch) / "tradebook"
+            length = 0
+            with uploaded.open("wb") as target:
+                try:
+                    while chunk := await asyncio.wait_for(
+                        request.content.read(BIST_UPLOAD_CHUNK), 30
+                    ):
+                        length += len(chunk)
+                        if length > BIST_IMPORT_LIMIT:
+                            raise ApiError(413, "bist_file_too_large", limit_message)
+                        target.write(chunk)
+                except TimeoutError as exc:
+                    raise ApiError(
+                        408, "bist_upload_timeout", "İşlem dosyası yüklemesi durdu."
+                    ) from exc
+            if not length:
+                raise ApiError(400, "empty_bist_file", "BIST işlem defteri dosyası boş.")
+
+            worker = asyncio.create_task(
+                asyncio.to_thread(import_tradebook, state_dir, uploaded, filename, symbol)
+            )
+            try:
+                summary = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # The worker still owns the upload until it commits or rolls back.
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
+            except TradebookError as exc:
+                raise ApiError(400, "invalid_bist_file", str(exc)) from exc
+            except (BadZipFile, ValueError) as exc:
+                raise ApiError(400, "invalid_bist_file", "BIST işlem defteri okunamadı.") from exc
+    return _json(summary, status=201)
 
 
 async def _overview(request: web.Request) -> web.Response:
@@ -445,19 +546,27 @@ async def _archive(request: web.Request) -> web.Response:
 
 
 async def _depth(request: web.Request) -> web.Response:
-    if _mode(request) != "live":
-        raise ApiError(
-            400, "unsupported_depth", "Derinlik yalnızca canlı Binance Spot için sunulur."
-        )
-    return _json(await request.app[MARKET].depth(_symbol(request)))
+    mode = _mode(request)
+    if mode == "live":
+        return _json(await request.app[MARKET].depth(_symbol(request)))
+    if mode == "stock":
+        return _json(await stock_depth(request.app[MARKET], _symbol(request)))
+    raise ApiError(
+        400, "unsupported_depth", "Derinlik yalnızca canlı piyasa veya hisse modunda sunulur."
+    )
 
 
 async def _orderflow(request: web.Request) -> web.Response:
-    if _mode(request) != "live":
-        raise ApiError(
-            400, "unsupported_orderflow", "İşlem akışı yalnızca canlı Binance Spot için sunulur."
-        )
-    return _json(await request.app[MARKET].orderflow(_symbol(request)))
+    mode = _mode(request)
+    if mode == "live":
+        return _json(await request.app[MARKET].orderflow(_symbol(request)))
+    if mode == "stock":
+        return _json(await stock_orderflow(request.app[MARKET], _symbol(request)))
+    raise ApiError(
+        400,
+        "unsupported_orderflow",
+        "İşlem akışı yalnızca canlı piyasa veya hisse modunda sunulur.",
+    )
 
 
 def _file(directory: Path, relative: str, *, cache: str) -> web.FileResponse:
@@ -472,10 +581,18 @@ def _file(directory: Path, relative: str, *, cache: str) -> web.FileResponse:
     )
 
 
-async def _index(request: web.Request) -> web.FileResponse:
-    if not (request.app[DIST] / "index.html").is_file():
-        raise ApiError(404, "studio_missing", "Studio ön yüzü henüz derlenmemiş.")
-    return _file(request.app[DIST], "index.html", cache="no-cache")
+async def _index(request: web.Request) -> web.Response:
+    try:
+        index = (request.app[DIST] / "index.html").read_bytes()
+    except FileNotFoundError as exc:
+        raise ApiError(404, "studio_missing", "Studio ön yüzü henüz derlenmemiş.") from exc
+    # Reproducible release archives reuse timestamps across builds.
+    return web.Response(
+        body=index,
+        content_type="text/html",
+        charset="utf-8",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 async def _favicon(request: web.Request) -> web.FileResponse:
@@ -492,12 +609,14 @@ def create_app(
     data_dir: Path | None = None, dist: Path | None = None, state_dir: Path | None = None
 ) -> web.Application:
     if data_dir is None:
-        data_dir = Path(os.environ.get("CROCODILE_DATA_DIR") or Settings().data_dir)
+        default_data_dir = (USER_APP_DIR / "data") if FROZEN else Settings().data_dir
+        data_dir = Path(os.environ.get("CROCODILE_DATA_DIR") or default_data_dir)
     app = web.Application(middlewares=[_local_requests], client_max_size=96_000)
     app[DATA_DIR] = data_dir.expanduser().resolve()
     app[DIST] = (dist or DEFAULT_DIST).expanduser().resolve()
     app[STATE_DIR] = (state_dir or DEFAULT_STATE_DIR).expanduser().resolve()
     app[STRATEGY_SLOTS] = asyncio.Semaphore(2)
+    app[BIST_IMPORT_SLOT] = asyncio.Semaphore(1)
     app.cleanup_ctx.append(_market_session)
     app.cleanup_ctx.append(_live_session)
     app.cleanup_ctx.append(_alert_session)
@@ -508,7 +627,9 @@ def create_app(
             web.get("/api/bars", _bars),
             web.get("/api/quote", _quote),
             web.get("/api/volume-delta", _volume_delta),
+            web.post("/api/volume-delta/import-bist", _import_bist_delta),
             web.get("/api/stream", _stream),
+            web.get("/api/stock-stream", _stock_stream),
             web.get("/api/overview", _overview),
             web.get("/api/assets", _assets),
             web.get("/api/archive", _archive),
@@ -530,6 +651,30 @@ def create_app(
     return app
 
 
+def _probe_existing_studio(host: str, port: int) -> bool:
+    """Return True if a Crocodile Studio instance is already answering on host:port."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=0.8) as resp:
+            if resp.status != 200:
+                return False
+            payload = json.loads(resp.read().decode("utf-8"))
+            return payload.get("engine") == "Crocodile"
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return False
+
+
+def _choose_port(host: str, preferred: int) -> int:
+    """Find preferred port if bindable, else the first free port in preferred..preferred+32."""
+    for candidate in range(preferred, min(65536, preferred + 33)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host, candidate))
+                return candidate
+            except OSError:
+                continue
+    return preferred
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -537,23 +682,57 @@ def main() -> None:
     parser.add_argument("--dist", type=Path)
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--open", dest="open_browser", action="store_true")
+    parser.add_argument("--no-open", dest="no_open", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port 1 ile 65535 arasında olmalı.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    open_browser = (FROZEN or args.open_browser) and not args.no_open
+    port = args.port
+
+    if FROZEN and _probe_existing_studio(HOST, port):
+        url = f"http://{HOST}:{port}/"
+        print(f"Crocodile Studio zaten calisiyor: {url}", flush=True)
+        if open_browser:
+            webbrowser.open(url)
+        return
+
+    if FROZEN:
+        port = _choose_port(HOST, port)
+        url = f"http://{HOST}:{port}/"
+        print(
+            "\n".join(
+                [
+                    "==============================================",
+                    "  Crocodile Studio 0.14.0 (Engine 0.6.0)",
+                    f"  Adres : {url}",
+                    f"  Veri  : {args.state_dir or DEFAULT_STATE_DIR}",
+                    "  Kapatmak icin bu pencereyi kapatin (Ctrl+C)",
+                    "==============================================",
+                ]
+            ),
+            flush=True,
+        )
+
     def started(message: str) -> None:
         print(message, flush=True)
-        if args.open_browser:
-            url = f"http://{HOST}:{args.port}/"
+        if open_browser:
+            url = f"http://{HOST}:{port}/"
             threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
-    web.run_app(
-        create_app(args.data_dir, args.dist, args.state_dir),
-        host=HOST,
-        port=args.port,
-        print=started,
-    )
+    try:
+        web.run_app(
+            create_app(args.data_dir, args.dist, args.state_dir),
+            host=HOST,
+            port=port,
+            print=started,
+        )
+    except Exception as exc:
+        log.exception("Crocodile Studio baslatilamadi: %s", exc)
+        if FROZEN and sys.stdin is not None and sys.stdin.isatty():
+            input("\nHata olustu. Cikmak icin Enter'a basin...")
+        raise
 
 
 if __name__ == "__main__":

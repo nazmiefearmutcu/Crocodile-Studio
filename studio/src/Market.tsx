@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ArrowDownUp, ArrowUpRight, Grid2X2, List, Search, Star } from 'lucide-react';
-import { amount, percent, price, shortSymbol, tone, type MarketRow, type Overview } from './data';
+import { amount, percent, price, shortSymbol, tone, type Overview } from './data';
+import { MarketHeatmap } from './MarketHeatmap';
 
 type Props = {
   overview?: Overview;
@@ -10,6 +11,11 @@ type Props = {
   watch: string[];
 };
 type Sort = 'quoteVolume' | 'change' | 'price';
+const HEATMAP_LIMIT = 60;
+const STABLECOIN_BASES = new Set([
+  'AEUR', 'BUSD', 'DAI', 'EURC', 'EURI', 'FDUSD', 'FRXUSD', 'PYUSD', 'RLUSD', 'TUSD', 'U',
+  'USD1', 'USDC', 'USDD', 'USDE', 'USDP', 'USDS', 'USDT', 'UST', 'USTC', 'XUSD',
+]);
 
 export function Market({ overview, error, onOpen, onPin, watch }: Props) {
   const [filter, setFilter] = useState('');
@@ -19,15 +25,18 @@ export function Market({ overview, error, onOpen, onPin, watch }: Props) {
   const [descending, setDescending] = useState(true);
   const [view, setView] = useState<'table' | 'map'>('table');
   const [limit, setLimit] = useState(50);
+  const aggregate = useMemo(() => (overview?.rows ?? [])
+    .filter(row => !STABLECOIN_BASES.has(row.label.split('/', 1)[0])), [overview]);
   const rows = useMemo(() => {
     const query = filter.trim().toLowerCase();
-    return (overview?.rows ?? [])
+    const column = view === 'map' ? 'quoteVolume' : sort;
+    const direction = view === 'map' || descending ? -1 : 1;
+    return aggregate
       .filter(row => row.quoteVolume >= (Number(minimum) || 0)
         && (movement === 'all' || (movement === 'up' && row.change > 0) || (movement === 'down' && row.change < 0))
         && (!query || row.label.toLowerCase().includes(query) || row.id.toLowerCase().includes(query)))
-      .sort((a, b) => descending ? b[sort] - a[sort] : a[sort] - b[sort]);
-  }, [overview, filter, minimum, movement, descending, sort]);
-  const aggregate = overview?.rows ?? [];
+      .sort((a, b) => direction * (a[column] - b[column]));
+  }, [aggregate, filter, minimum, movement, descending, sort, view]);
   const advancing = aggregate.filter(row => row.change > 0).length;
   const declining = aggregate.filter(row => row.change < 0).length;
 
@@ -35,14 +44,9 @@ export function Market({ overview, error, onOpen, onPin, watch }: Props) {
     if (sort === column) setDescending(value => !value);
     else { setSort(column); setDescending(true); }
   }
-  function tileStyle(row: MarketRow) {
-    const strength = .10 + Math.min(.65, Math.abs(row.change) / 18);
-    const color = row.change > 0 ? '23, 126, 102' : row.change < 0 ? '158, 62, 83' : '76, 105, 141';
-    return { backgroundColor: `rgba(${color}, ${strength})` };
-  }
   return <section className="analysis-page">
     <div className="page-title">
-      <div><h1>Piyasa tarayıcısı</h1><p>Binance spot · USDT pariteleri · 24 saatlik görünüm</p></div>
+      <div><h1>Piyasa tarayıcısı</h1><p>Binance Spot · USDT pariteleri · Sabit coinler hariç</p></div>
       <div className="segmented" aria-label="Görünüm">
         <button className={view === 'table' ? 'selected' : ''} onClick={() => setView('table')}><List size={16} /> Liste</button>
         <button className={view === 'map' ? 'selected' : ''} onClick={() => setView('map')}><Grid2X2 size={16} /> Isı haritası</button>
@@ -58,17 +62,12 @@ export function Market({ overview, error, onOpen, onPin, watch }: Props) {
       <label className="search-field"><Search size={17} /><input aria-label="Parite filtrele" placeholder="Parite filtrele" value={filter} onChange={event => setFilter(event.target.value)} /></label>
       <select aria-label="Fiyat yönü" value={movement} onChange={event => setMovement(event.target.value)}><option value="all">Tüm yönler</option><option value="up">Yükselenler</option><option value="down">Düşenler</option></select>
       <label className="inline-label">Asgari hacim <input aria-label="Asgari 24 saatlik hacim" type="number" min={0} placeholder="USDT" value={minimum} onChange={event => setMinimum(event.target.value)} /></label>
-      <span className="result-count">{rows.length} sonuç</span>
+      <span className="result-count">{view === 'map' && rows.length > HEATMAP_LIMIT ? `${HEATMAP_LIMIT} / ${rows.length} parite` : `${rows.length} sonuç`}</span>
     </div>
     {error && <div className="inline-error" role="alert">{error}</div>}
     {!overview && !error ? <div className="empty">Piyasa verisi alınıyor…</div> : null}
     {overview && !rows.length ? <div className="empty">Bu filtrelerle eşleşen parite bulunamadı.</div> : null}
-    {view === 'map' && rows.length > 0 && <div className="heatmap">
-      {rows.slice(0, 60).map(row => <button key={row.id} style={tileStyle(row)} onClick={() => onOpen(row.id)} className="heat-tile">
-        <span>{shortSymbol(row.id).split('/')[0]}</span><strong className={tone(row.change)}>{percent(row.change)}</strong>
-        <small>{amount(row.quoteVolume)} USDT</small>
-      </button>)}
-    </div>}
+    {view === 'map' && rows.length > 0 && <MarketHeatmap rows={rows.slice(0, HEATMAP_LIMIT)} onOpen={onOpen} />}
     {view === 'table' && rows.length > 0 && <>
       <div className="table-scroll"><table>
         <thead><tr><th>Parite</th>

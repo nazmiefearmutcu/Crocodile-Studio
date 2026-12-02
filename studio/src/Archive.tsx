@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Database } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
+import { Database, Upload } from 'lucide-react';
 import { shortSymbol, timestamp, useRequest } from './data';
 
 const names: Record<string, string> = {
@@ -18,15 +18,67 @@ const names: Record<string, string> = {
 };
 
 type ArchiveData = { channels: { id: string; available: boolean }[]; rows: Record<string, unknown>[] };
+type BistImport = {
+  symbol: string; importedDays: number; skippedDays: number; matchedTrades: number;
+  firstDate: string | null; lastDate: string | null;
+};
 
-export function Archive() {
+export function Archive({ bistSymbol, onOpenBist }: { bistSymbol?: string; onOpenBist: (symbol: string) => void }) {
   const catalog = useRequest<ArchiveData>('/api/archive', 30000);
   const [selected, setSelected] = useState('');
+  const [ticker, setTicker] = useState(bistSymbol?.replace(/@XIST$/, '') ?? '');
+  const [tradebook, setTradebook] = useState<File>();
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string>();
+  const [importResult, setImportResult] = useState<BistImport>();
   const channel = selected || catalog.data?.channels.find(item => item.available)?.id || '';
   const data = useRequest<ArchiveData>(channel ? `/api/archive?channel=${encodeURIComponent(channel)}` : null, 30000);
   const available = catalog.data?.channels.some(item => item.id === channel && item.available);
+
+  async function importTradebook(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!tradebook || importing) return;
+    setImporting(true);
+    setImportError(undefined);
+    setImportResult(undefined);
+    try {
+      const query = new URLSearchParams({ symbol: ticker.trim().toUpperCase(), filename: tradebook.name });
+      const response = await fetch(`/api/volume-delta/import-bist?${query}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: tradebook,
+      });
+      const result = await response.json().catch(() => undefined);
+      if (!response.ok || !result) throw new Error(result?.error?.message ?? 'İşlem defteri içe aktarılamadı.');
+      setImportResult(result as BistImport);
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : 'İşlem defteri içe aktarılamadı.');
+    } finally {
+      setImporting(false);
+    }
+  }
+
   return <section className="analysis-page archive-browser">
     <div className="page-title"><div><h1>Crocodile arşivi</h1><p>Arşive kaydedilen en yeni kayıtlar</p></div><Database size={22} /></div>
+    <form className="bist-import" onSubmit={importTradebook} aria-label="BIST işlem defteri içe aktar">
+      <h2>BIST işlem defteri</h2>
+      <p className="muted">Günlük hacim deltası için DataStore’un aylık işlem defteri dosyasını seç.</p>
+      <div className="bist-import-controls">
+        <label className="alert-form-item">Hisse kodu<input value={ticker} maxLength={12} placeholder="THYAO" required disabled={importing}
+          onChange={event => setTicker(event.target.value.toUpperCase())} /></label>
+        <label className="alert-form-item">İşlem defteri dosyası<input type="file" accept=".zip,.csv" required disabled={importing}
+          onChange={event => setTradebook(event.target.files?.[0])} /></label>
+        <button type="submit" className="accent-button" disabled={importing || !ticker.trim() || !tradebook}><Upload size={15} /> İçe aktar</button>
+      </div>
+      {importing && <p role="status" className="muted">İşlem defteri okunuyor…</p>}
+      {importError && <p role="alert" className="negative">{importError}</p>}
+      {importResult && <div className="bist-import-result">
+        <p role="status">{shortSymbol(importResult.symbol)} · {importResult.importedDays} gün aktarıldı
+          {importResult.skippedDays > 0 ? ` · ${importResult.skippedDays} günün işlem yönü doğrulanamadı` : ''}</p>
+        {importResult.firstDate && importResult.lastDate && <p className="muted">
+          {importResult.firstDate.split('-').reverse().join('.')} – {importResult.lastDate.split('-').reverse().join('.')}
+        </p>}
+        {importResult.importedDays > 0 && <button type="button" className="quiet-button" onClick={() => onOpenBist(importResult.symbol)}>Günlük grafikte aç</button>}
+      </div>}
+    </form>
     <div className="table-controls">
       <label className="alert-form-item">Veri sınıfı
         <select value={channel} onChange={event => setSelected(event.target.value)}>

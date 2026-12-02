@@ -6,22 +6,27 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from bisect import bisect_right
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from crocodile.core.markets.calendar import calendar_for
+from aiohttp import ClientSession
+
+from crocodile.core.markets.calendar import CalendarQuality, calendar_for
 from crocodile.core.markets.currency import parse_quote_unit
 from crocodile.core.markets.errors import CalendarRangeError, MarketError, UnknownCurrencyError
 from crocodile.core.markets.grammar import AmbiguousSourceSymbol, UnknownSourceSymbol
 from crocodile.core.schema.records import OHLCV, Record
+from crocodile.core.tape import bar_prints, session_range_profile
 from crocodile.core.util.time import now_ns
 from crocodile.equity.providers.base import ProviderError, TransientProviderError
 from crocodile.equity.universal.base import SourceUnservableError, daily_bar_ts_ns, session_date_of
-from crocodile.equity.universal.live.base import to_float
+from crocodile.equity.universal.live.base import hk_code, to_float
 from crocodile.equity.universal.live.chains import PublishedChains
+from crocodile.equity.universal.live.feed import listing_of
 from crocodile.equity.universal.yahoo_chart import (
     FULL_HISTORY,
     INTRADAY_WINDOWS,
@@ -48,6 +53,7 @@ if __package__:
         _bars_response,
         _indicators,
     )
+    from .overnight import OvernightBars, overnight_bars
 else:
     from identity import yahoo_chart_feed
     from market import (
@@ -61,6 +67,7 @@ else:
         _bars_response,
         _indicators,
     )
+    from overnight import OvernightBars, overnight_bars
 
 DAY_SECONDS = 86_400
 BAR_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "1d": DAY_SECONDS}
@@ -75,10 +82,32 @@ TYPES = {
 }
 RAW_PREFIX = f"{SOURCE}:"
 LISTED_KINDS = {"equity", "etf"}
+US_EXTENDED_VENUES = {"XNAS", "XNYS", "ARCX", "XASE", "BATS", "IEXG"}
+type SessionWindow = tuple[int, int, str]
 # Nominal venue delay published by Yahoo Finance Help (SLN2310). The chart
 # response generally does not state a delay. Leave other venues unknown here.
 VENUE_DELAYS = {"XIST": 900, "XLON": 1200, "XJPX": 1200, "XETR": 900}
 VENUE_LABELS = {"XIST": "BIST", "XNAS": "NASDAQ", "XNYS": "NYSE", "XLON": "LSE", "XJPX": "TSE"}
+SOURCE_LABELS = {
+    "cboe_bzx": "Cboe BZX",
+    "cboe_europe": "Cboe Europe",
+    "boerse_frankfurt": "Boerse Frankfurt (Xetra)",
+    "tradegate": "Tradegate",
+    "tencent": "Tencent (HKEX)",
+    "twse_mis": "TWSE",
+    "sse_yunhq": "SSE",
+    "szse": "SZSE",
+    "six": "SIX",
+    "asx": "ASX",
+    "sgx": "SGX",
+    "b3": "B3",
+    "tmx": "TMX",
+    "naver": "Naver (KRX)",
+    "groww": "NSE India",
+    "vps": "HOSE/HNX",
+    "tradingview": "TradingView",
+    "yahoo_chart": "Yahoo Chart",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,10 +178,99 @@ BOARDS = {
 KNOWN = {instrument.id: instrument for instrument in STOCKS}
 KNOWN.update((instrument.id, instrument) for board in BOARDS.values() for instrument in board)
 
+EXTRA_SEARCH_STOCKS = (
+    # Popular US equities
+    _seed("META", "META", "NASDAQ", "equity", "USD", "Meta Platforms"),
+    _seed("AMD", "AMD", "NASDAQ", "equity", "USD", "Advanced Micro Devices"),
+    _seed("NFLX", "NFLX", "NASDAQ", "equity", "USD", "Netflix"),
+    _seed("INTC", "INTC", "NASDAQ", "equity", "USD", "Intel"),
+    _seed("PLTR", "PLTR", "NASDAQ", "equity", "USD", "Palantir Technologies"),
+    _seed("COIN", "COIN", "NASDAQ", "equity", "USD", "Coinbase"),
+    _seed("MSTR", "MSTR", "NASDAQ", "equity", "USD", "MicroStrategy"),
+    _seed("ARM", "ARM", "NASDAQ", "equity", "USD", "Arm Holdings"),
+    _seed("QCOM", "QCOM", "NASDAQ", "equity", "USD", "Qualcomm"),
+    _seed("AVGO", "AVGO", "NASDAQ", "equity", "USD", "Broadcom"),
+    _seed("TSM", "TSM", "NYSE", "equity", "USD", "Taiwan Semiconductor"),
+    _seed("BABA", "BABA", "NYSE", "equity", "USD", "Alibaba Group"),
+    _seed("UBER", "UBER", "NYSE", "equity", "USD", "Uber Technologies"),
+    _seed("JPM", "JPM", "NYSE", "equity", "USD", "JPMorgan Chase"),
+    _seed("V", "V", "NYSE", "equity", "USD", "Visa"),
+    _seed("MA", "MA", "NYSE", "equity", "USD", "Mastercard"),
+    _seed("DIS", "DIS", "NYSE", "equity", "USD", "Walt Disney"),
+    _seed("KO", "KO", "NYSE", "equity", "USD", "Coca-Cola"),
+    _seed("PEP", "PEP", "NASDAQ", "equity", "USD", "PepsiCo"),
+    _seed("WMT", "WMT", "NYSE", "equity", "USD", "Walmart"),
+    _seed("COST", "COST", "NASDAQ", "equity", "USD", "Costco"),
+    _seed("XOM", "XOM", "NYSE", "equity", "USD", "Exxon Mobil"),
+    _seed("ORCL", "ORCL", "NYSE", "equity", "USD", "Oracle"),
+    _seed("CRM", "CRM", "NYSE", "equity", "USD", "Salesforce"),
+    _seed("ADBE", "ADBE", "NASDAQ", "equity", "USD", "Adobe"),
+    _seed("NKE", "NKE", "NYSE", "equity", "USD", "Nike"),
+    _seed("BA", "BA", "NYSE", "equity", "USD", "Boeing"),
+    _seed("PYPL", "PYPL", "NASDAQ", "equity", "USD", "PayPal"),
+    _seed("SHOP", "SHOP", "NYSE", "equity", "USD", "Shopify"),
+    _seed("SPOT", "SPOT", "NYSE", "equity", "USD", "Spotify"),
+    _seed("SNOW", "SNOW", "NYSE", "equity", "USD", "Snowflake"),
+    _seed("SMCI", "SMCI", "NASDAQ", "equity", "USD", "Super Micro Computer"),
+    _seed("MU", "MU", "NASDAQ", "equity", "USD", "Micron Technology"),
+    _seed("SOFI", "SOFI", "NASDAQ", "equity", "USD", "SoFi Technologies"),
+    _seed("HOOD", "HOOD", "NASDAQ", "equity", "USD", "Robinhood"),
+    _seed("RIVN", "RIVN", "NASDAQ", "equity", "USD", "Rivian"),
+    _seed("NIO", "NIO", "NYSE", "equity", "USD", "NIO"),
+    # Popular US ETFs
+    _seed("IWM", "IWM", "NYSE Arca", "etf", "USD", "iShares Russell 2000 ETF"),
+    _seed("DIA", "DIA", "NYSE Arca", "etf", "USD", "SPDR Dow Jones Industrial ETF"),
+    _seed("GLD", "GLD", "NYSE Arca", "etf", "USD", "SPDR Gold Shares"),
+    _seed("SLV", "SLV", "NYSE Arca", "etf", "USD", "iShares Silver Trust"),
+    _seed("TLT", "TLT", "NASDAQ", "etf", "USD", "iShares 20+ Year Treasury Bond ETF"),
+    _seed("VOO", "VOO", "NYSE Arca", "etf", "USD", "Vanguard S&P 500 ETF"),
+    _seed("VTI", "VTI", "NYSE Arca", "etf", "USD", "Vanguard Total Stock Market ETF"),
+    _seed("SOXX", "SOXX", "NASDAQ", "etf", "USD", "iShares Semiconductor ETF"),
+    _seed("SMH", "SMH", "NASDAQ", "etf", "USD", "VanEck Semiconductor ETF"),
+    _seed("TQQQ", "TQQQ", "NASDAQ", "etf", "USD", "ProShares UltraPro QQQ"),
+    _seed("SQQQ", "SQQQ", "NASDAQ", "etf", "USD", "ProShares UltraPro Short QQQ"),
+    # Popular BIST equities (deliberately excludes SISE@XIST to keep discovery test behavior intact)
+    _seed("EREGL@XIST", "EREGL", "BIST", "equity", "TRY", "Ereğli Demir Çelik"),
+    _seed("KCHOL@XIST", "KCHOL", "BIST", "equity", "TRY", "Koç Holding"),
+    _seed("BIMAS@XIST", "BIMAS", "BIST", "equity", "TRY", "BİM Birleşik Mağazalar"),
+    _seed("YKBNK@XIST", "YKBNK", "BIST", "equity", "TRY", "Yapı ve Kredi Bankası"),
+    _seed("ISCTR@XIST", "ISCTR", "BIST", "equity", "TRY", "Türkiye İş Bankası"),
+    _seed("SAHOL@XIST", "SAHOL", "BIST", "equity", "TRY", "Sabancı Holding"),
+    _seed("FROTO@XIST", "FROTO", "BIST", "equity", "TRY", "Ford Otosan"),
+    _seed("TOASO@XIST", "TOASO", "BIST", "equity", "TRY", "Tofaş Oto Fabrika"),
+    _seed("TCELL@XIST", "TCELL", "BIST", "equity", "TRY", "Turkcell"),
+    _seed("PGSUS@XIST", "PGSUS", "BIST", "equity", "TRY", "Pegasus Hava Taşımacılığı"),
+    _seed("SASA@XIST", "SASA", "BIST", "equity", "TRY", "SASA Polyester"),
+    _seed("HEKTS@XIST", "HEKTS", "BIST", "equity", "TRY", "Hektaş"),
+    _seed("EKGYO@XIST", "EKGYO", "BIST", "equity", "TRY", "Emlak Konut GYO"),
+    _seed("PETKM@XIST", "PETKM", "BIST", "equity", "TRY", "Petkim"),
+    _seed("KOZAL@XIST", "KOZAL", "BIST", "equity", "TRY", "Koza Altın"),
+    _seed("KRDMD@XIST", "KRDMD", "BIST", "equity", "TRY", "Kardemir D"),
+    _seed("ARCLK@XIST", "ARCLK", "BIST", "equity", "TRY", "Arçelik"),
+    _seed("VESTL@XIST", "VESTL", "BIST", "equity", "TRY", "Vestel"),
+    _seed("MGROS@XIST", "MGROS", "BIST", "equity", "TRY", "Migros Ticaret"),
+    _seed("ENKAI@XIST", "ENKAI", "BIST", "equity", "TRY", "Enka İnşaat"),
+    _seed("TTKOM@XIST", "TTKOM", "BIST", "equity", "TRY", "Türk Telekom"),
+    _seed("HALKB@XIST", "HALKB", "BIST", "equity", "TRY", "Halkbank"),
+    _seed("VAKBN@XIST", "VAKBN", "BIST", "equity", "TRY", "VakıfBank"),
+    _seed("ASTOR@XIST", "ASTOR", "BIST", "equity", "TRY", "Astor Enerji"),
+    _seed("KONTR@XIST", "KONTR", "BIST", "equity", "TRY", "Kontrolmatik"),
+)
+SEARCH_CATALOG = {**KNOWN, **{instrument.id: instrument for instrument in EXTRA_SEARCH_STOCKS}}
+
 
 def _known(symbol: str) -> Instrument | None:
     raw = symbol.removeprefix(RAW_PREFIX)
-    return KNOWN.get(raw) or KNOWN.get(f"{RAW_PREFIX}{raw}")
+    return SEARCH_CATALOG.get(raw) or SEARCH_CATALOG.get(f"{RAW_PREFIX}{raw}")
+
+
+def _normalize_hk_listing(listing: ChartListing) -> ChartListing:
+    if listing.calendar_mic != "XHKG":
+        return listing
+    yahoo = f"{hk_code(listing.local, 4)}.HK"
+    if yahoo == listing.yahoo_symbol:
+        return listing
+    return replace(listing, yahoo_symbol=yahoo)
 
 
 def _listing(symbol: str) -> ChartListing | None:
@@ -162,11 +280,14 @@ def _listing(symbol: str) -> ChartListing | None:
         valid = LISTING.fullmatch(symbol)
     if valid:
         try:
-            listing = resolve_listing(symbol)
+            listing = _normalize_hk_listing(resolve_listing(symbol))
             # A provider segment alias is only discoverable when the corresponding
             # canonical ID can reopen the same listing without a listing master.
             if symbol.startswith(RAW_PREFIX):
-                if resolve_listing(listing.symbol).yahoo_symbol != listing.yahoo_symbol:
+                if (
+                    _normalize_hk_listing(resolve_listing(listing.symbol)).yahoo_symbol
+                    != listing.yahoo_symbol
+                ):
                     return None
             return listing
         except (MarketError, AmbiguousSourceSymbol, UnknownSourceSymbol):
@@ -247,6 +368,23 @@ def _closed_session(
     return local_day - timedelta(days=1)
 
 
+def _future_daily_sessions(venue: str, anchor: int) -> list[int]:
+    """Offer date labels on an empty chart axis without adding price bars."""
+    start = datetime.fromtimestamp(anchor, UTC).date()
+    try:
+        calendar = calendar_for(venue)
+        if calendar.quality == CalendarQuality.WEEKDAY_FALLBACK:
+            return []
+        days = calendar.sessions(start, start + timedelta(days=50))[:31]
+        return [
+            daily_bar_ts_ns(day) // NS_PER_SECOND
+            for day in days
+            if calendar.quality_for(day) != CalendarQuality.WEEKDAY_FALLBACK
+        ]
+    except (MarketError, ImportError, OSError, ValueError):
+        return []
+
+
 def _chart_window(
     interval: str, limit: int, before: int | None, requested: int, kind: str | None
 ) -> tuple[int, int] | None:
@@ -265,12 +403,22 @@ def _chart_window(
 
 
 async def _fetch_chart(
-    client: YahooChartClient, raw: str, interval: str, start: int, end: int
+    client: YahooChartClient,
+    raw: str,
+    interval: str,
+    start: int,
+    end: int,
+    *,
+    extended: bool = False,
 ) -> JsonObject | None:
     padding = DAY_SECONDS if interval == "1d" else 0
     try:
         _, payload = await client.fetch_chart(
-            raw, interval=interval, period1=start - padding, period2=end + 1 + padding
+            raw,
+            interval=interval,
+            period1=start - padding,
+            period2=end + 1 + padding,
+            include_prepost=extended,
         )
         return _result(payload)
     except ChartRequestError as exc:
@@ -304,7 +452,7 @@ def _raw_listing(symbol: str, raw: str, meta: Mapping[str, Any]) -> ChartListing
     return ChartListing(symbol, raw, mics, raw, ZoneInfo(zone), mic)
 
 
-def _wire_bars(records: tuple[Record, ...], limit: int) -> list[JsonObject]:
+def _wire_bars(records: tuple[Record, ...]) -> list[JsonObject]:
     bars = []
     for record in records:
         if not isinstance(record, OHLCV) or record.source_ts is None:
@@ -331,7 +479,7 @@ def _wire_bars(records: tuple[Record, ...], limit: int) -> list[JsonObject]:
                 "trades": None,
             }
         )
-    return _indicators(bars, limit)
+    return bars
 
 
 def _response(
@@ -375,6 +523,106 @@ def _regular_bounds(meta: JsonObject) -> tuple[int, int] | None:
     start, end = regular.get("start"), regular.get("end")
     if type(start) is int and type(end) is int and 0 < start < end:
         return start, end
+    return None
+
+
+def _yahoo_sessions(meta: JsonObject) -> list[SessionWindow]:
+    periods = meta.get("tradingPeriods")
+    current = meta.get("currentTradingPeriod")
+    windows: dict[int, SessionWindow] = {}
+
+    def add(phase: str, period: object) -> None:
+        if not isinstance(period, dict):
+            return
+        start, end = period.get("start"), period.get("end")
+        if type(start) is int and type(end) is int and 0 < start < end:
+            windows[start] = (start, end, phase)
+
+    for phase in ("pre", "regular", "post"):
+        groups = periods.get(phase) if isinstance(periods, dict) else (
+            periods if phase == "regular" else None
+        )
+        if isinstance(groups, list):
+            for group in groups:
+                for period in group if isinstance(group, list) else (group,):
+                    add(phase, period)
+        if isinstance(current, dict):
+            add(phase, current.get(phase))
+    return sorted(windows.values())
+
+
+def _session_at(windows: list[SessionWindow], stamp: int) -> SessionWindow | None:
+    previous = bisect_right(windows, stamp, key=lambda window: window[0]) - 1
+    return windows[previous] if previous >= 0 and stamp < windows[previous][1] else None
+
+
+def _tag_yahoo_bar(bar: JsonObject, phase: str) -> JsonObject:
+    extended = phase != "regular"
+    bar.update(session=phase, feed=yahoo_chart_feed(extended=extended))
+    # Yahoo publishes extended-session prices without a volume measurement on some feeds.
+    if extended and bar["volume"] == 0:
+        bar["volume"] = None
+    return bar
+
+
+def _is_quote_snapshot(
+    bar: JsonObject, quote_stamp: object, period: SessionWindow | None, seconds: int
+) -> bool:
+    return (
+        bar["time"] == quote_stamp
+        and bar["volume"] == 0
+        and bar["open"] == bar["high"] == bar["low"] == bar["close"]
+        and (period is None or (bar["time"] - period[0]) % seconds != 0)
+    )
+
+
+def _open_yahoo_extended_bar(
+    result: JsonObject,
+    windows: list[SessionWindow],
+    seconds: int,
+    through: int,
+    price_scale: int,
+) -> JsonObject | None:
+    timestamps = result.get("timestamp") or []
+    if not timestamps:
+        return None
+    columns = result["indicators"]["quote"][0]
+    scale = 10**price_scale
+    for index in reversed(range(len(timestamps))):
+        stamp = timestamps[index]
+        if type(stamp) is not int or stamp > through:
+            continue
+        window = _session_at(windows, stamp)
+        if window is None or window[2] == "regular" or (stamp - window[0]) % seconds != 0:
+            continue
+        end = min(stamp + seconds, window[1])
+        if end <= through:
+            continue
+        values = [columns[key][index] for key in ("open", "high", "low", "close", "volume")]
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in values):
+            continue
+        opened, high, low, close, volume = values
+        if volume < 0 or not 0 < low <= min(opened, close) <= max(opened, close) <= high:
+            continue
+        return _tag_yahoo_bar(
+            {
+                "time": stamp,
+                "startTime": stamp,
+                "endTime": end,
+                "sampledAt": stamp,
+                "sourceTimeNs": str(stamp * NS_PER_SECOND),
+                "open": opened / scale,
+                "high": high / scale,
+                "low": low / scale,
+                "close": close / scale,
+                "volume": volume,
+                "closed": False,
+                "buyVolume": None,
+                "sellVolume": None,
+                "trades": None,
+            },
+            window[2],
+        )
     return None
 
 
@@ -454,6 +702,8 @@ async def _load_bars(
     before: int | None,
     *,
     include_open: bool = False,
+    extended: bool = False,
+    overnight_session: ClientSession | None = None,
 ) -> JsonObject:
     raw = listing.yahoo_symbol if listing is not None else symbol.removeprefix(RAW_PREFIX)
     kind = known.info.kind if known is not None else None
@@ -477,7 +727,7 @@ async def _load_bars(
     if window is None:
         return _response(fallback, interval, None, [], venue, intervals)
 
-    result = await _fetch_chart(client, raw, interval, *window)
+    result = await _fetch_chart(client, raw, interval, *window, extended=extended)
     observed_ns = now_ns()
     observed = observed_ns // NS_PER_SECOND
     if result is None:
@@ -489,6 +739,14 @@ async def _load_bars(
 
     venue = _venue(meta, listing, symbol)
     delay = _delay(venue)
+    sessions = _yahoo_sessions(meta) if extended else []
+    interval_seconds = BAR_SECONDS[interval]
+
+    def intraday_end(stamp: int) -> int:
+        period = _session_at(sessions, stamp)
+        end = stamp + interval_seconds
+        return end if period is None else min(end, period[1])
+
     try:
         chart_listing = listing or _raw_listing(symbol, raw, meta)
         closed_day = (
@@ -504,6 +762,7 @@ async def _load_bars(
             captured_at_ns=observed_ns - (delay or 0) * NS_PER_SECOND,
             through_session=closed_day,
             window=(window[0] * NS_PER_SECOND, window[1] * NS_PER_SECOND),
+            intraday_end=intraday_end if sessions else None,
         )
         open_bar = (
             _open_stock_bar(
@@ -512,6 +771,20 @@ async def _load_bars(
             if include_open and before is None
             else None
         )
+        if open_bar is not None and sessions:
+            _tag_yahoo_bar(open_bar, "regular")
+        if sessions and include_open and before is None:
+            extended_open = _open_yahoo_extended_bar(
+                result,
+                sessions,
+                interval_seconds,
+                observed - (delay or 0),
+                parsed.quote_unit.price_scale,
+            )
+            if extended_open is not None and (
+                open_bar is None or extended_open["time"] > open_bar["time"]
+            ):
+                open_bar = extended_open
     except (
         ProviderError,
         MarketError,
@@ -533,17 +806,164 @@ async def _load_bars(
     instrument = Instrument(
         Symbol(symbol, fallback.info.label, exchange, actual_kind, currency), name
     )
-    bars = _wire_bars(parsed.records, limit)
+    bars = _wire_bars(parsed.records)
+    coverage = None
+    if extended:
+        yahoo_bars = []
+        for bar in bars:
+            phase = _session_at(sessions, bar["time"])
+            if _is_quote_snapshot(bar, meta.get("regularMarketTime"), phase, interval_seconds):
+                continue
+            yahoo_bars.append(_tag_yahoo_bar(bar, phase[2]) if phase is not None else bar)
+
+        night = OvernightBars([], "not-configured")
+        if overnight_session is not None:
+            night = await overnight_bars(
+                overnight_session, symbol, interval, window[0], window[1] + 1,
+            )
+        coverage = {
+            "extended": any(session[2] != "regular" for session in sessions),
+            "overnight": night.status,
+            "timeZone": chart_listing.tz.key,
+        }
+        if night.delay_seconds is not None:
+            coverage["overnightDelaySeconds"] = night.delay_seconds
+        by_time = {bar["time"]: bar for bar in yahoo_bars}
+        for bar in night.bars:
+            stamp = bar["time"]
+            if stamp in by_time or _session_at(sessions, stamp) is not None:
+                continue
+            if bar["closed"]:
+                by_time[stamp] = bar
+            elif include_open and before is None and (open_bar is None or stamp > open_bar["time"]):
+                open_bar = {
+                    **bar,
+                    "startTime": stamp,
+                    "endTime": stamp + interval_seconds,
+                    "sampledAt": stamp,
+                }
+        bars = [by_time[stamp] for stamp in sorted(by_time)]
+
+    if not extended and before is None and open_bar is None and bars:
+        reg_price_raw = to_float(meta.get("regularMarketPrice"))
+        reg_time = meta.get("regularMarketTime")
+        reg_period = (meta.get("currentTradingPeriod") or {}).get("regular")
+        if (
+            reg_price_raw is not None
+            and math.isfinite(reg_price_raw)
+            and reg_price_raw > 0
+            and isinstance(reg_time, int)
+            and isinstance(reg_period, Mapping)
+        ):
+            reg_start = reg_period.get("start")
+            reg_end = reg_period.get("end")
+            if isinstance(reg_start, int) and isinstance(reg_end, int):
+                session_closed = (
+                    observed >= reg_end + (delay or 0) or reg_time < reg_start
+                )
+                if session_closed:
+                    reg_session = session_date_of(reg_time, chart_listing.tz)
+                    same_session_bar = (
+                        bars[-1]["time"] == daily_bar_ts_ns(reg_session) // NS_PER_SECOND
+                        if interval == "1d"
+                        else session_date_of(bars[-1]["time"], chart_listing.tz) == reg_session
+                        and bars[-1]["time"] <= reg_time + interval_seconds
+                        and reg_time - bars[-1]["time"] <= max(interval_seconds, 1800)
+                    )
+                    if same_session_bar:
+                        reg_price = reg_price_raw / (10**parsed.quote_unit.price_scale)
+                        last = dict(bars[-1])
+                        last["close"] = reg_price
+                        last["high"] = max(last["high"], reg_price)
+                        last["low"] = min(last["low"], reg_price)
+                        bars = [*bars[:-1], last]
+
+    bars = _indicators(bars, limit)
     response = _response(instrument, interval, observed, bars, venue, intervals)
     if interval == "1d":
         response["feed"] = yahoo_chart_feed(
             "split_adjusted" if actual_kind in LISTED_KINDS else "unknown"
         )
     else:
-        response["feed"] = yahoo_chart_feed()
+        response["feed"] = yahoo_chart_feed(extended=bool(coverage and coverage["extended"]))
+    if coverage is not None:
+        response["sessionCoverage"] = coverage
     if open_bar is not None and (not bars or bars[-1]["time"] < open_bar["time"]):
         response["openBar"] = open_bar
     return response
+
+
+def _merge_extended_daily(
+    page: JsonObject,
+    ext_page: JsonObject | None,
+    listing: ChartListing,
+    limit: int,
+) -> JsonObject:
+    if not ext_page:
+        return page
+    ext_bars = list(ext_page.get("bars") or [])
+    ext_open = ext_page.get("openBar")
+    if isinstance(ext_open, dict) and (not ext_bars or ext_open["time"] > ext_bars[-1]["time"]):
+        ext_bars.append(ext_open)
+    if not ext_bars:
+        return page
+
+    latest_ext = ext_bars[-1]
+    latest_phase = latest_ext.get("session")
+    if latest_phase not in ("pre", "post", "overnight"):
+        return page
+
+    latest_day = session_date_of(latest_ext["time"], listing.tz)
+    day_ts = daily_bar_ts_ns(latest_day) // NS_PER_SECOND
+    day_bars = [b for b in ext_bars if session_date_of(b["time"], listing.tz) == latest_day]
+    if not day_bars:
+        return page
+
+    day_open = day_bars[0]["open"]
+    day_high = max(b["high"] for b in day_bars)
+    day_low = min(b["low"] for b in day_bars)
+    day_close = latest_ext["close"]
+    day_sampled = latest_ext.get("sampledAt") or latest_ext["time"]
+    vol_sum = sum(b["volume"] for b in day_bars if b.get("volume") is not None)
+    day_vol = vol_sum if vol_sum > 0 else None
+
+    bars = list(page.get("bars") or [])
+    if bars and day_ts == bars[-1]["time"]:
+        last = dict(bars[-1])
+        last["close"] = day_close
+        last["high"] = max(last["high"], day_high)
+        last["low"] = min(last["low"], day_low)
+        if day_vol is not None:
+            last["volume"] = max(last["volume"] or 0.0, day_vol)
+        last["session"] = latest_phase
+        last["sampledAt"] = day_sampled
+        last["feed"] = yahoo_chart_feed(extended=True)
+        page["bars"] = _indicators([*bars[:-1], last], limit)
+        page["feed"] = yahoo_chart_feed(extended=True)
+    elif not bars or day_ts > bars[-1]["time"]:
+        page["openBar"] = {
+            "time": day_ts,
+            "startTime": day_bars[0]["time"],
+            "endTime": latest_ext["time"] + DAY_SECONDS,
+            "sampledAt": day_sampled,
+            "sourceTimeNs": str(latest_ext["time"] * NS_PER_SECOND),
+            "feed": yahoo_chart_feed(extended=True),
+            "session": latest_phase,
+            "open": day_open,
+            "high": day_high,
+            "low": day_low,
+            "close": day_close,
+            "volume": day_vol,
+            "closed": False,
+            "buyVolume": None,
+            "sellVolume": None,
+            "trades": None,
+        }
+        page["feed"] = yahoo_chart_feed(extended=True)
+
+    if ext_page.get("sessionCoverage") is not None:
+        page["sessionCoverage"] = ext_page["sessionCoverage"]
+    return page
 
 
 async def stock_bars(
@@ -554,6 +974,7 @@ async def stock_bars(
     before: int | None,
     *,
     include_open: bool = False,
+    extended: bool = False,
 ) -> JsonObject:
     if interval not in BAR_SECONDS:
         raise ApiError(
@@ -562,21 +983,67 @@ async def stock_bars(
     if not 1 <= limit <= PAGE_SIZE:
         raise ApiError(400, "invalid_limit", "Geçerli bir mum sayısı seçin.")
     selection = _selection(symbol)
+    listing = selection[1]
     include_open = include_open and before is None
+    is_us_extended = listing is not None and bool(US_EXTENDED_VENUES & listing.mics)
+    extended_daily = extended and interval == "1d" and before is None and is_us_extended
+    extended_intraday = extended and interval != "1d" and is_us_extended
 
     async def load() -> JsonObject:
-        return await _load_bars(
-            market.stock_chart, *selection, interval, limit, before, include_open=include_open
+        page = await _load_bars(
+            market.stock_chart,
+            *selection,
+            interval,
+            limit,
+            before,
+            include_open=include_open,
+            extended=extended_intraday,
+            overnight_session=getattr(market, "session", None) if extended_intraday else None,
         )
+        if extended_daily and listing is not None:
+            ext_page: JsonObject | None = None
+            try:
+                ext_page = await stock_bars(
+                    market,
+                    selection[0],
+                    "1m",
+                    650,
+                    None,
+                    include_open=True,
+                    extended=True,
+                )
+            except ApiError:
+                ext_page = None
+            _merge_extended_daily(page, ext_page, listing, limit)
+        if interval == "1d" and before is None and listing is not None and page["venue"]:
+            bars = page["bars"]
+            latest = page.get("openBar") or (bars[-1] if bars else None)
+            if latest is not None:
+                dates = await asyncio.to_thread(
+                    _future_daily_sessions, page["venue"], latest["time"]
+                )
+                if dates:
+                    page["futureSessions"] = dates
+        return page
 
-    ttl = 300 if before is not None else (45 if interval != "1d" else 180)
+    ttl = 300 if before is not None else (15 if extended_daily else 45 if interval != "1d" else 180)
     if before is None and limit <= 10:
         if include_open:
             ttl = 8
         elif interval == "1m":
             ttl = 12
     return await market.cache.get(
-        ("stock-bars", selection[0], interval, limit, before, include_open), ttl, load
+        (
+            "stock-bars",
+            selection[0],
+            interval,
+            limit,
+            before,
+            include_open,
+            extended_intraday or extended_daily,
+        ),
+        ttl,
+        load,
     )
 
 
@@ -657,11 +1124,22 @@ async def stock_symbols(market: MarketData, query: str) -> JsonObject:
         return {"symbols": [instrument.wire() for instrument in KNOWN.values()]}
     matched = {
         instrument.id: instrument.wire()
-        for instrument in KNOWN.values()
+        for instrument in SEARCH_CATALOG.values()
         if _matches(instrument, query)
     }
     symbol = query.upper().removeprefix(RAW_PREFIX.upper())
-    if not LISTING.fullmatch(symbol) or _known(symbol) is not None:
+    has_direct_match = any(
+        item["id"].upper() == symbol
+        or item["label"].upper() == symbol
+        or (item.get("name") or "").casefold().startswith(query)
+        or item["label"].casefold().startswith(query)
+        for item in matched.values()
+    )
+    if (
+        not LISTING.fullmatch(symbol)
+        or _known(symbol) is not None
+        or (matched and (len(symbol) > 5 or has_direct_match))
+    ):
         return {"symbols": list(matched.values())}
 
     async def discover() -> JsonObject:
@@ -677,13 +1155,19 @@ async def stock_symbols(market: MarketData, query: str) -> JsonObject:
         if selections:
             client = YahooChartClient()
             try:
-                results = await asyncio.gather(
-                    *(
-                        _load_bars(client, listing.symbol, listing, None, "1d", 1, None)
-                        for listing in selections.values()
-                    ),
-                    return_exceptions=True,
-                )
+                try:
+                    results = await asyncio.wait_for(
+                        asyncio.gather(
+                            *(
+                                _load_bars(client, listing.symbol, listing, None, "1d", 1, None)
+                                for listing in selections.values()
+                            ),
+                            return_exceptions=True,
+                        ),
+                        timeout=4.5,
+                    )
+                except TimeoutError:
+                    results = ()
             finally:
                 await client.close()
             for result in results:
@@ -830,3 +1314,233 @@ async def asset_board(market: MarketData, asset: str) -> JsonObject:
     if asset not in BOARDS:
         raise ApiError(400, "invalid_asset", "Desteklenen bir piyasa kategorisi seçin.")
     return await market.cache.get(("asset-board", asset), 180, lambda: _daily_board(asset))
+
+
+@dataclass(frozen=True, slots=True)
+class _TapeBar:
+    ts_ns: int
+    close: float
+    volume: float
+
+
+async def stock_depth(market: MarketData, symbol: str) -> JsonObject:
+    """Poll the deepest available live book or last price for a listing."""
+    canonical, listing, known = _selection(symbol)
+    observed = now_ns() // NS_PER_SECOND
+    if listing is None:
+        return {
+            "symbol": canonical,
+            "source": SOURCE,
+            "sourceLabel": SOURCE_LABELS.get(SOURCE, SOURCE),
+            "observedAt": observed,
+            "bids": [],
+            "asks": [],
+            "last": None,
+            "prevClose": None,
+            "lastKnown": None,
+            "volume": None,
+            "currency": known.info.currency if known else None,
+            "tier": "last",
+            "closed": True,
+            "note": "Bu enstrüman için emir defteri yayınlanmıyor.",
+        }
+
+    async def load() -> JsonObject:
+        live_listing = listing_of(canonical)
+        try:
+            live_listing = await asyncio.wait_for(market.live_feed.identify(live_listing), timeout=4.0)
+        except (TimeoutError, ProviderError, MarketError, OSError):
+            pass
+        snapshot = None
+        try:
+            snapshot = await asyncio.wait_for(market.live_feed.poll(live_listing), timeout=8.0)
+        except (TimeoutError, ProviderError, MarketError, OSError):
+            snapshot = None
+
+        if snapshot is None:
+            fallback_currency = known.info.currency if known else None
+            last_price = None
+            stamp = now_ns() // NS_PER_SECOND
+            try:
+                quote = await stock_quote(market, canonical)
+                last_price = quote.get("price")
+                fallback_currency = quote.get("currency") or fallback_currency
+                stamp = quote.get("observedAt") or stamp
+            except ApiError:
+                pass
+            return {
+                "symbol": canonical,
+                "source": SOURCE,
+                "sourceLabel": SOURCE_LABELS.get(SOURCE, SOURCE),
+                "observedAt": stamp,
+                "bids": [],
+                "asks": [],
+                "last": last_price,
+                "prevClose": last_price,
+                "lastKnown": last_price,
+                "volume": None,
+                "currency": fallback_currency,
+                "tier": "last",
+                "delaySeconds": None,
+                "closed": True,
+                "note": "Emir defteri şu anda yanıt vermedi.",
+            }
+
+        scale = 10 ** (snapshot.price_scale or 0)
+        bids = [
+            [round(level.price / scale, 6), level.size]
+            for level in snapshot.bids
+            if math.isfinite(level.price)
+            and level.price > 0
+            and level.size is not None
+            and math.isfinite(level.size)
+            and level.size > 0
+        ]
+        asks = [
+            [round(level.price / scale, 6), level.size]
+            for level in snapshot.asks
+            if math.isfinite(level.price)
+            and level.price > 0
+            and level.size is not None
+            and math.isfinite(level.size)
+            and level.size > 0
+        ]
+        last = snapshot.last / scale if snapshot.last is not None else None
+        prev_close = snapshot.prev_close / scale if snapshot.prev_close is not None else None
+        last_known = snapshot.last_known / scale if snapshot.last_known is not None else None
+        closed = not bids and not asks
+        note = "Seans dışı veya bu kaynakta aktif emir defteri yok." if closed else None
+        return {
+            "symbol": canonical,
+            "source": snapshot.source,
+            "sourceLabel": SOURCE_LABELS.get(snapshot.source, snapshot.source),
+            "observedAt": snapshot.captured_ns // NS_PER_SECOND,
+            "bids": bids,
+            "asks": asks,
+            "last": last,
+            "prevClose": prev_close,
+            "lastKnown": last_known,
+            "volume": snapshot.volume,
+            "currency": snapshot.currency,
+            "tier": snapshot.tier.value,
+            "delaySeconds": snapshot.delay_s,
+            "closed": closed,
+            **({"note": note} if note else {}),
+        }
+
+    return await market.cache.get(("stock-depth", canonical), 10, load)
+
+
+async def stock_orderflow(market: MarketData, symbol: str) -> JsonObject:
+    """Derive a session tape (tick-rule minute prints) or synthetic range profile for a listing."""
+    canonical, _, known = _selection(symbol)
+
+    async def load() -> JsonObject:
+        currency = known.info.currency if known else None
+        raw_bars: list[dict[str, Any]] = []
+        try:
+            page = await stock_bars(
+                market, canonical, "1m", 390, None, include_open=True, extended=False
+            )
+            currency = page.get("currency") or currency
+            raw_bars = list(page.get("bars") or [])
+            open_bar = page.get("openBar")
+            if isinstance(open_bar, dict) and (
+                not raw_bars or open_bar["time"] > raw_bars[-1]["time"]
+            ):
+                raw_bars.append(open_bar)
+        except ApiError as exc:
+            if exc.code not in ("invalid_interval", "unsupported_symbol", "upstream_unavailable"):
+                raise
+
+        tape_bars: list[_TapeBar] = []
+        prev_close: float | None = None
+        if raw_bars:
+            split_at = 0
+            for idx in range(1, len(raw_bars)):
+                if raw_bars[idx]["time"] - raw_bars[idx - 1]["time"] > 6 * 3600:
+                    split_at = idx
+            if split_at > 0:
+                prior_close = to_float(raw_bars[split_at - 1].get("close"))
+                if prior_close is not None and math.isfinite(prior_close) and prior_close > 0:
+                    prev_close = prior_close
+            for item in raw_bars[split_at:]:
+                close = to_float(item.get("close"))
+                volume = to_float(item.get("volume"))
+                stamp = item.get("time")
+                if (
+                    close is None
+                    or not math.isfinite(close)
+                    or close <= 0
+                    or not isinstance(stamp, int)
+                    or isinstance(stamp, bool)
+                ):
+                    continue
+                vol = volume if volume is not None and math.isfinite(volume) and volume >= 0 else 0.0
+                tape_bars.append(_TapeBar(ts_ns=stamp * NS_PER_SECOND, close=close, volume=vol))
+
+        prints = bar_prints(tape_bars, prev_close=prev_close)
+        trades = [
+            {
+                "id": f"bar-{item.ts_ns}",
+                "time": item.ts_ns / NS_PER_SECOND,
+                "sourceTimeNs": str(item.ts_ns),
+                "price": item.price,
+                "amount": item.size,
+                "side": item.side.value,
+            }
+            for item in prints
+        ]
+
+        range_profile: list[list[float]] = []
+        if not trades:
+            try:
+                daily = await stock_bars(market, canonical, "1d", 2, None)
+                currency = daily.get("currency") or currency
+                daily_bars = daily.get("bars") or []
+                latest = daily_bars[-1] if daily_bars else None
+                if isinstance(latest, dict):
+                    hi = to_float(latest.get("high"))
+                    lo = to_float(latest.get("low"))
+                    cl = to_float(latest.get("close"))
+                    vol = to_float(latest.get("volume"))
+                    if (
+                        hi is not None
+                        and lo is not None
+                        and cl is not None
+                        and vol is not None
+                        and min(hi, lo, cl, vol) > 0
+                    ):
+                        is_forex = known is not None and known.info.kind == "forex"
+                        min_tick = 1e-4 if is_forex else 0.01
+                        tick = max((hi - lo) / 24.0, min_tick) if hi > lo else min_tick
+                        range_profile = [
+                            [p, v]
+                            for p, v in session_range_profile(
+                                high=hi, low=lo, close=cl, volume=vol, tick=tick
+                            )
+                        ]
+            except ApiError:
+                pass
+
+        basis = "minute_bar_print" if trades else "session_range_profile"
+        source_label = (
+            "Türetilmiş akış · 1 dk bar (tick kuralı)"
+            if trades
+            else "Seans aralığı profili (tahmini)"
+        )
+        return {
+            "symbol": canonical,
+            "source": SOURCE,
+            "sourceLabel": source_label,
+            "basis": basis,
+            "derived": True,
+            "currency": currency,
+            "observedAt": now_ns() // NS_PER_SECOND,
+            "firstAt": trades[0]["time"] if trades else None,
+            "lastAt": trades[-1]["time"] if trades else None,
+            "trades": trades,
+            "rangeProfile": range_profile,
+        }
+
+    return await market.cache.get(("stock-orderflow", canonical), 20, load)

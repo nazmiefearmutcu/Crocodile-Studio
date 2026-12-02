@@ -30,11 +30,12 @@ CAPTURED_NS = 1_794_471_000_000_000_000
 THYAO = LiveListing(mic="XIST", local_symbol="THYAO")
 KFH = LiveListing(mic="XKUW", local_symbol="KFH")
 AAPL = LiveListing(mic="XNAS", local_symbol="AAPL")
-NO_TABLE = LiveListing(mic="AQSE", local_symbol="ABC")
+NO_TABLE = LiveListing(mic="GSXL", local_symbol="ABC")
 THYAO_NAME = "T" + chr(0xFC) + "rk Hava Yollari Anonim Ortakligi"
 
 _EXTRA_MICS = frozenset(
     {
+        "AQSE",
         "BVCA",
         "CHIA",
         "DSMD",
@@ -104,7 +105,7 @@ def test_a_market_in_neither_table_has_no_symbol() -> None:
 def test_extra_suffix_rows_are_dotted_and_allow_listed() -> None:
     table = extra_suffixes()
     assert set(table) == _EXTRA_MICS
-    assert len(table) == 15
+    assert len(table) == 16
     registry = ExchangeRegistry()
     for mic, suffix in table.items():
         assert suffix.startswith("."), mic
@@ -121,7 +122,7 @@ def test_supported_mics_is_the_grammar_plus_the_extra_table() -> None:
     supported = YahooChartLive.supported_mics
     assert supported == grammar | _EXTRA_MICS
     assert "XIST" in supported and "XKUW" in supported
-    assert "AQSE" not in supported
+    assert "GSXL" not in supported
 
 
 def test_serves_follows_the_symbol_spelling() -> None:
@@ -330,3 +331,12 @@ async def test_the_snapshot_from_the_source_is_last_tier_with_no_records() -> No
     assert snapshot.tier is LiveTier.LAST
     assert snapshot.prev_close == 314.75
     assert snapshot_records(snapshot) == []
+
+
+@pytest.mark.parametrize("local", ["700", "0700", "00700"])
+def test_a_hong_kong_code_is_padded_to_yahoos_four_digits(local: str) -> None:
+    assert yahoo_symbol(LiveListing(mic="XHKG", local_symbol=local)) == "0700.HK"
+
+
+def test_a_five_digit_hong_kong_code_keeps_its_digits() -> None:
+    assert yahoo_symbol(LiveListing(mic="XHKG", local_symbol="80737")) == "80737.HK"

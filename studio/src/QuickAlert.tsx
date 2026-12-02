@@ -44,7 +44,13 @@ export function QuickAlert({ target, close, saved }: { target: AlertIntent; clos
     }
   }
 
-  return <dialog ref={host} onCancel={close} className="dialog quick-alert" aria-label="Fiyat alarmı">
+  return <dialog ref={host} onCancel={close} className="dialog quick-alert" aria-label="Fiyat alarmı" onClick={event => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (event.target === event.currentTarget &&
+      (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) {
+      close();
+    }
+  }}>
     <div className="dialog-title"><div><h2>{symbol} fiyat alarmı</h2>
       {target.marketPrice != null && <p>Son fiyat {price(target.marketPrice)} {target.currency}</p>}</div>
       <button type="button" className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>

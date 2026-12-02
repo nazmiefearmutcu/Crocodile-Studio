@@ -1,4 +1,27 @@
-# Crocodile
+# Crocodile Studio & Engine
+
+**Crocodile Studio (`0.14.0`)** is a local financial charting, market scanner, order-flow, technical alerts, and strategy backtest terminal built on the **Crocodile Engine (`0.6.0`)** and [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/).
+
+## Download & Run (Windows `.exe`)
+
+Download the standalone single-file executable from the [GitHub Releases](https://github.com/nazmiefearmutcu/Crocodile-Studio/releases) page:
+
+- **`Crocodile-Studio-0.14.0-win64.exe`** — no Python, Node.js, or manual setup required.
+- Double-clicking starts the local Crocodile Studio server (`http://127.0.0.1:8787/`) and automatically opens your browser.
+- User settings, watchlists, drawings, and local state are saved under `%LOCALAPPDATA%\Crocodile Studio`.
+- Verify integrity using `SHA256SUMS.txt` included in the release.
+
+## Studio Highlights
+
+- **Real-time streaming:** Low-latency Binance WebSocket crypto feeds and live Yahoo Finance stock/BIST streaming (`/api/stock-stream`).
+- **Charting & Indicators:** 63 technical indicators, multi-pane layouts, interactive drawing tools, and extended-hours session visibility.
+- **Market Scanner & Order Flow:** Unified watchlist, rapid ticker search, market overview, and depth/flow views.
+- **Alerts & Strategy Backtesting:** Indicator-based alerts and local historical strategy simulation.
+- See [`studio/README.md`](studio/README.md) for Studio build and CLI options (`--port`, `--no-open`, `--state-dir`).
+
+---
+
+# Crocodile Engine
 
 Crocodile is a Python market-data engine for collecting, normalizing, storing, and replaying crypto and equity data, including listings outside the US keyed by ISO 10383 MIC. It writes a local Parquet lake, exposes it through DuckDB, and provides CLI, REST, and MCP interfaces over a shared capability registry.
 
@@ -97,7 +120,7 @@ Crocodile also collects equities listed outside the US. A market reference layer
 
 ### What is covered
 
-`src/crocodile/core/markets/data/exchanges.csv` lists 172 exchanges in 129 countries. Each row gives the time zone, trading currency, usual quote scale, weekend and research tier. A closing time is given for 69 of the 172 rows (68 from the library calendar and one from a primary source); the other 103 are marked `close_local:unknown` in their notes. The table is an allow-list: a listing whose exchange is not in it is skipped and counted under `unknown_exchange_code`, and adding an exchange is a data change.
+`src/crocodile/core/markets/data/exchanges.csv` lists 172 exchanges in 129 countries. Each row gives the time zone, trading currency, usual quote scale, weekend and research tier. Every row also gives its regular session, an opening and a closing time (`open_local`, `close_local`): 68 from the library calendar, 13 measured from Yahoo's chart answer for a listing of that market (`measured`), one from the exchange's own calendar (`primary`) and 90 compiled from the exchanges' published hours (`curated`). The notes column names the origin of each, and a market without a library calendar is open only between those two times. The table is an allow-list: a listing whose exchange is not in it is skipped and counted under `unknown_exchange_code`, and adding an exchange is a data change.
 
 68 of them have a library calendar from `exchange_calendars`. The other 104 use a weekday fallback. Their weekend is Saturday and Sunday unless the table says otherwise, and where that weekend is unverified the notes column says so. The fallback knows no holidays, so a day without data there is recorded as `no_data`, not as a gap.
 
@@ -109,11 +132,11 @@ Listings live in a local listing master, `<data_dir>/reference/listings.sqlite`.
 
 Beside the daily pipeline, `crocodile.equity.universal.live` answers what a listing is doing now. `LiveFeed.poll` asks the sources of the listing's market, deepest view first, and returns one snapshot: the last trade, the session's figures, the resting bid and ask levels the publisher exposes, and its recent prints. `snapshot_records` turns it into `BookSnapshot`, `Quote` and `Trade` records. Nothing is written to the lake by a live read.
 
-How deep the answer is depends on the market, and `crocodile.equity.universal.live.registry.coverage` reports it. Ten markets answer with a multi-level order book (Taiwan, Taipei Exchange, Shanghai, Shenzhen, Beijing, Korea, India NSE, Ho Chi Minh, Hanoi and Xetra), sixteen with a top of book, and the rest with the last price and the session's figures. The measured table, one listing per market, is [docs/live-coverage.md](docs/live-coverage.md); `scripts/measure_live_coverage.py` regenerates it. 36 markets that are open by default have no keyless source, and that page says so for each.
+Where a market publishes no tape, `crocodile.core.tape` derives one from the chart's one-minute bars (one print per minute at its close, its side by the tick rule) and spreads a session known only by its figures over its own range; `crocodile.equity.universal.live.tape` turns those into records under the `minute_bar_print` (derived) and `session_range_profile` (synthetic) bases. How deep the answer is depends on the market, and `crocodile.equity.universal.live.registry.coverage` reports it. Ten markets answer with a multi-level order book (Taiwan, Taipei Exchange, Shanghai, Shenzhen, Beijing, Korea, India NSE, Ho Chi Minh, Hanoi and Xetra), sixteen with a top of book, and the rest with the last price and the session's figures. The measured table, one listing per market, is [docs/live-coverage.md](docs/live-coverage.md); `scripts/measure_live_coverage.py` regenerates it. 36 markets that are open by default have no keyless source, and that page says so for each.
 
 Futures, options, currencies, indices and government bonds are read by `crocodile.equity.universal.live.assets`. `AssetFeed.board` lists one derivatives venue's contracts (52 venues, among them Eurex, CME, NSE and Borsa Istanbul's VIOP), the composite currency pairs, the indices or the bonds; `AssetFeed.quotes` reads any mix of tickers; `AssetFeed.option_series` lists an underlying's series (each contract family and expiry) and `AssetFeed.option_chain` returns its listed options, all of them or one series, with the greeks the scanner states. A futures row becomes a `DerivativeTicker` and an `OpenInterest`, an index row an `IndexValue`, a chain `OptionsChain` records. `crocodile.equity.universal.live.chains` reads whole chains from the publishers themselves, with the sizes, volume and open interest the scanner does not state: Cboe's delayed file for US shares and indices, Bybit and Deribit for crypto. All of it is one aggregator's scanner: there is no order book for these instruments, and a row carries the delay the scanner states for it.
 
-The sources are the exchange's own public service where one answers a plain request, aggregators where none does, and 48 exchange price boards described as data in `src/crocodile/equity/universal/live/data/sites.json`. They follow the same three rules as the daily sources below. A polled book is a sample: its records carry the `polled_book_snapshot` basis, and a publisher's stated delay travels with the snapshot.
+The sources are the exchange's own public service where one answers a plain request, aggregators where none does, and 50 exchange price boards described as data in `src/crocodile/equity/universal/live/data/sites.json`. For the shares of the US and of fifteen European home markets, Cboe's own books (`cboe_bzx`, `cboe_europe`) give a top of book with sizes from one file per book; the record names Cboe, never the listing exchange. They follow the same three rules as the daily sources below. A polled book is a sample: its records carry the `polled_book_snapshot` basis, and a publisher's stated delay travels with the snapshot.
 
 ### Sources and usage classes
 

@@ -3,7 +3,7 @@ export type FeedIdentity = {
   provider: string;
   scope: string;
   transport: 'stream' | 'poll' | 'archive';
-  session: 'continuous' | 'regular' | 'unknown';
+  session: 'continuous' | 'regular' | 'extended' | 'overnight' | 'unknown';
   adjustment: 'raw' | 'split_adjusted' | 'unknown';
 };
 
@@ -18,7 +18,7 @@ export function sameFeed(left?: FeedIdentity | null, right?: FeedIdentity | null
 
 export function feedLabel(feed?: FeedIdentity | null) {
   if (feed?.id === 'binance:spot') return 'Binance Spot';
-  if (feed?.id === 'yahoo_chart:regular') return 'Yahoo Chart';
+  if (feed?.provider === 'yahoo_chart') return 'Yahoo Chart';
   if (feed?.provider === 'alpaca') return `Alpaca ${feed.scope.toUpperCase()}`;
   return undefined;
 }
