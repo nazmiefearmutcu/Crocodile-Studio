@@ -15,7 +15,7 @@ export function Settings({ preference, setPreference, flow, setFlow, close, equi
   return <dialog ref={ref} onCancel={close} className="dialog settings-drawer" aria-label="Ayarlar" onClick={event => {
     if (event.target === event.currentTarget && event.clientX < event.currentTarget.getBoundingClientRect().left) close();
   }}>
-    <div className="dialog-title"><div><h2>Ayarlar</h2><p>Crocodile Studio 0.14.0</p></div><button className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
+    <div className="dialog-title"><div><h2>Ayarlar</h2><p>Crocodile Studio 0.15.0</p></div><button className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
     <div className="settings-body">
       <label className="alert-form-item">Veri kaynağı <select aria-label="Veri kaynağı tercihi" value={preference} onChange={event => setPreference(event.target.value as SourcePreference)}>
         <option value="auto">Otomatik</option><option value="live">Binance Spot</option><option value="stock">Hisse piyasaları</option><option value="lake">Crocodile arşivi</option>

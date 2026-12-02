@@ -1,13 +1,14 @@
 # Crocodile Studio & Engine
 
-**Crocodile Studio (`0.14.0`)** is a local financial charting, market scanner, order-flow, technical alerts, and strategy backtest terminal built on the **Crocodile Engine (`0.6.0`)** and [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/).
+**Crocodile Studio (`0.15.0`)** is a native Windows desktop market terminal (with Edge WebView2) and charting suite built on the **Crocodile Engine (`0.6.0`)** and [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/).
 
-## Download & Run (Windows `.exe`)
+## Download & Run (Windows Desktop App)
 
-Download the standalone single-file executable from the [GitHub Releases](https://github.com/nazmiefearmutcu/Crocodile-Studio/releases) page:
+Download the standalone single-file desktop application from the [GitHub Releases](https://github.com/nazmiefearmutcu/Crocodile-Studio/releases) page:
 
-- **`Crocodile-Studio-0.14.0-win64.exe`** — no Python, Node.js, or manual setup required.
-- Double-clicking starts the local Crocodile Studio server (`http://127.0.0.1:8787/`) and automatically opens your browser.
+- **`Crocodile-Studio-0.15.0-win64.exe`** — no Python, Node.js, or manual setup required.
+- Double-clicking launches **Crocodile Studio** directly in its own native desktop window (no browser tab or terminal window).
+- Optional `--headless` launches the local backend server only (`http://127.0.0.1:8787/`).
 - User settings, watchlists, drawings, and local state are saved under `%LOCALAPPDATA%\Crocodile Studio`.
 - Verify integrity using `SHA256SUMS.txt` included in the release.
 
@@ -17,7 +18,7 @@ Download the standalone single-file executable from the [GitHub Releases](https:
 - **Charting & Indicators:** 63 technical indicators, multi-pane layouts, interactive drawing tools, and extended-hours session visibility.
 - **Market Scanner & Order Flow:** Unified watchlist, rapid ticker search, market overview, and depth/flow views.
 - **Alerts & Strategy Backtesting:** Indicator-based alerts and local historical strategy simulation.
-- See [`studio/README.md`](studio/README.md) for Studio build and CLI options (`--port`, `--no-open`, `--state-dir`).
+- See [`studio/README.md`](studio/README.md) for Studio build and CLI options (`--headless`, `--port`, `--state-dir`, `--debug`).
 
 ---
 

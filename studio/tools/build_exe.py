@@ -14,19 +14,21 @@ STUDIO_DIR = REPO_ROOT / "studio"
 DIST_DIR = STUDIO_DIR / "dist"
 ICON_PATH = STUDIO_DIR / "public" / "favicon.ico"
 OUTPUT_DIR = REPO_ROOT.parent.parent / "outputs"
-APP_VERSION = "0.14.0"
+APP_VERSION = "0.15.0"
 EXE_NAME = f"Crocodile-Studio-{APP_VERSION}-win64"
 
 STUDIO_MODULES = [
     "alert_service",
     "backtest",
     "bist_tradebook",
+    "desktop",
     "equity_live",
     "flow",
     "identity",
     "live",
     "market",
     "overnight",
+    "server",
     "stock_delta",
     "stock_stream",
     "stocks",
@@ -34,6 +36,9 @@ STUDIO_MODULES = [
 ]
 
 EXTRA_HIDDEN_IMPORTS = [
+    "clr",
+    "webview.platforms.winforms",
+    "webview.platforms.edgechromium",
     "crocodile.core.tape",
     "crocodile.equity.universal.live.tape",
     "crocodile.equity.universal.live.sources.cboe_books",
@@ -60,7 +65,7 @@ def main() -> None:
         "-m",
         "PyInstaller",
         "--onefile",
-        "--console",
+        "--windowed",
         "--noconfirm",
         "--clean",
         "--name",
@@ -79,6 +84,14 @@ def main() -> None:
         str(REPO_ROOT / "src"),
         "--add-data",
         f"{DIST_DIR}{os.pathsep}studio/dist",
+        "--add-data",
+        f"{ICON_PATH}{os.pathsep}studio/public",
+        "--collect-all",
+        "webview",
+        "--collect-all",
+        "clr_loader",
+        "--collect-all",
+        "pythonnet",
         "--collect-data",
         "crocodile",
         "--collect-data",
@@ -90,7 +103,7 @@ def main() -> None:
     ]
     for mod in [*STUDIO_MODULES, *EXTRA_HIDDEN_IMPORTS]:
         cmd.extend(["--hidden-import", mod])
-    cmd.append(str(STUDIO_DIR / "server.py"))
+    cmd.append(str(STUDIO_DIR / "desktop.py"))
 
     print("Running PyInstaller:", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=REPO_ROOT, check=True)

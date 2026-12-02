@@ -705,7 +705,7 @@ def main() -> None:
             "\n".join(
                 [
                     "==============================================",
-                    "  Crocodile Studio 0.14.0 (Engine 0.6.0)",
+                    "  Crocodile Studio 0.15.0 (Engine 0.6.0)",
                     f"  Adres : {url}",
                     f"  Veri  : {args.state_dir or DEFAULT_STATE_DIR}",
                     "  Kapatmak icin bu pencereyi kapatin (Ctrl+C)",
