@@ -21,10 +21,21 @@ type Entry = {
   retryAt: number;
   timer?: number;
   pending?: boolean;
+  controller?: AbortController;
 };
 
 const quotes = new Map<string, Entry>();
 const backgroundRefresh = 60000;
+let visibilityBound = false;
+
+function handleVisibilityChange() {
+  for (const [symbol, entry] of quotes) {
+    if (!entry.listeners.size) continue;
+    window.clearTimeout(entry.timer);
+    entry.timer = undefined;
+    schedule(symbol, entry);
+  }
+}
 
 function cadence(entry: Entry) {
   if (document.hidden) return backgroundRefresh;
@@ -41,11 +52,15 @@ function schedule(symbol: string, entry: Entry) {
   if (!entry.listeners.size || entry.pending || entry.timer !== undefined) return;
   entry.timer = window.setTimeout(async () => {
     entry.timer = undefined;
+    if (!entry.listeners.size) return;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 12000);
+    entry.controller = controller;
     entry.pending = true;
     entry.started = Date.now();
     try {
       const query = new URLSearchParams({ mode: 'stock', symbol });
-      const response = await fetch(`/api/quote?${query}`, { signal: AbortSignal.timeout(12000) });
+      const response = await fetch(`/api/quote?${query}`, { signal: controller.signal });
       if (!response.ok) {
         const retryAfter = response.headers.get('Retry-After');
         const seconds = retryAfter ? Number(retryAfter) : NaN;
@@ -54,6 +69,7 @@ function schedule(symbol: string, entry: Entry) {
         return;
       }
       const value: StockQuote = await response.json();
+      if (controller.signal.aborted || !entry.listeners.size) return;
       if (typeof value.symbol !== 'string' || !Number.isFinite(value.price) || !Number.isFinite(value.time)) return;
       entry.retryAt = 0;
       if ((entry.value?.time ?? 0) > value.time) return;
@@ -65,8 +81,10 @@ function schedule(symbol: string, entry: Entry) {
       entry.value = value;
       for (const listener of entry.listeners.keys()) listener();
     } catch {
-      entry.retryAt = Date.now() + 10000;
+      if (!controller.signal.aborted) entry.retryAt = Date.now() + 10000;
     } finally {
+      window.clearTimeout(timeoutId);
+      if (entry.controller === controller) entry.controller = undefined;
       entry.pending = false;
       schedule(symbol, entry);
     }
@@ -74,6 +92,10 @@ function schedule(symbol: string, entry: Entry) {
 }
 
 function listen(symbol: string, listener: Listener, refreshMs: number) {
+  if (!visibilityBound && typeof document !== 'undefined') {
+    visibilityBound = true;
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
   const entry = quotes.get(symbol) ?? { listeners: new Map<Listener, number>(), started: 0, retryAt: 0 };
   quotes.delete(symbol);
   quotes.set(symbol, entry);
@@ -81,18 +103,20 @@ function listen(symbol: string, listener: Listener, refreshMs: number) {
     if (quotes.size <= 64) break;
     if (key !== symbol && !cached.listeners.size && !cached.pending) quotes.delete(key);
   }
-  const reschedule = () => {
+  entry.listeners.set(listener, refreshMs);
+  window.clearTimeout(entry.timer);
+  entry.timer = undefined;
+  schedule(symbol, entry);
+  return () => {
+    entry.listeners.delete(listener);
     window.clearTimeout(entry.timer);
     entry.timer = undefined;
-    schedule(symbol, entry);
-  };
-  entry.listeners.set(listener, refreshMs);
-  document.addEventListener('visibilitychange', reschedule);
-  reschedule();
-  return () => {
-    document.removeEventListener('visibilitychange', reschedule);
-    entry.listeners.delete(listener);
-    reschedule();
+    if (!entry.listeners.size) {
+      entry.controller?.abort();
+      entry.controller = undefined;
+    } else {
+      schedule(symbol, entry);
+    }
   };
 }
 

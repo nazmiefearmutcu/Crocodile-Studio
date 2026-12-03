@@ -1,11 +1,12 @@
 {
   "name": "crocodile-studio",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node tools/run_unit_tests.mjs",
     "test:coherence": "node tests/browser/data-coherence.mjs",
     "benchmark:chart": "node tools/benchmark_chart.mjs"
   },

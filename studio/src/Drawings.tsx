@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { type IChartApi, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type SeriesType, type UTCTimestamp } from 'lightweight-charts';
 import { livePrice, price, type Bar, type Drawing, type DrawingTool, type Interval, type Point } from './data';
+import { lowerBound } from './binary-search';
 import { projectedChartSteps, projectedChartTime } from './chart-time';
 import './drawings.css';
 
@@ -110,13 +111,9 @@ function logicalForTime(chart: IChartApi, ctx: TimeContext, time: number): numbe
     const firstIdx = scale.timeToIndex(firstBar.time as UTCTimestamp);
     return firstIdx === null ? undefined : firstIdx + projectedChartSteps(firstBar.time, time, interval, stock);
   }
-  let lo = 0;
-  let hi = bars.length - 1;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >> 1;
-    if (bars[mid].time <= time) lo = mid;
-    else hi = mid;
-  }
+  const idx = lowerBound(bars, time, bar => bar.time);
+  const lo = bars.length < 2 ? 0 : idx >= bars.length - 1 ? bars.length - 2 : bars[idx].time === time ? idx : Math.max(0, idx - 1);
+  const hi = Math.min(bars.length - 1, lo + 1);
   const loIdx = scale.timeToIndex(bars[lo].time as UTCTimestamp);
   const hiIdx = scale.timeToIndex(bars[hi].time as UTCTimestamp);
   if (loIdx === null || hiIdx === null) return undefined;
@@ -713,6 +710,11 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   const [message, setMessage] = useState<string>();
   const [rulerLabel, setRulerLabel] = useState<string>();
   const [labelDraft, setLabelDraft] = useState('');
+  const [colorDraft, setColorDraft] = useState<string>();
+  const colorTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    if (colorTimer.current !== undefined) window.clearTimeout(colorTimer.current);
+  }, []);
   const [history, setHistory] = useState<{ undo: Drawing[][]; redo: Drawing[][] }>({ undo: [], redo: [] });
   const paint = useRef<Paint>({ drawings });
   const timeCtx = useRef<TimeContext>({ bars, interval, stock, futureSessions });
@@ -722,6 +724,8 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   const rulerDrag = useRef<RulerDrag>(undefined);
   const gate = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
+  const pickerBtn = useRef<HTMLButtonElement>(null);
+  const geometryCache = useRef(new WeakMap<Drawing, { key: string; frame: Geometry }>());
   const menuId = useId();
   const textContext = useRef<CanvasRenderingContext2D | null>(null);
   const drawing = selected === undefined ? undefined : drawings[selected];
@@ -791,9 +795,11 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     const overlay = gate.current;
     if (!active || !overlay) return;
     const element = chart.chartElement();
+    const scale = chart.timeScale();
     let frame = 0;
     let last = '';
     function align() {
+      frame = 0;
       if (!host.contains(element) || !overlay) return;
       const { width, height } = chart.paneSize(0);
       const left = chart.priceScale('left').width();
@@ -804,10 +810,19 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
         overlay.style.height = `${height}px`;
         last = layout;
       }
-      frame = window.requestAnimationFrame(align);
+    }
+    function scheduleAlign() {
+      if (!frame) frame = window.requestAnimationFrame(align);
     }
     align();
-    return () => window.cancelAnimationFrame(frame);
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(scheduleAlign) : undefined;
+    observer?.observe(host);
+    scale.subscribeSizeChange(scheduleAlign);
+    return () => {
+      observer?.disconnect();
+      scale.unsubscribeSizeChange(scheduleAlign);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
   }, [active, chart, host]);
 
   useLayoutEffect(() => {
@@ -832,6 +847,9 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
 
   useEffect(() => {
     if (!menuOpen) return;
+    window.requestAnimationFrame(() => {
+      menu.current?.querySelector<HTMLButtonElement>('.drawing-menu button')?.focus();
+    });
     function outside(event: globalThis.PointerEvent) {
       if (!menu.current?.contains(event.target as Node)) setMenuOpen(false);
     }
@@ -844,8 +862,10 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     function escape(event: globalThis.KeyboardEvent) {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if ((event.target as HTMLElement | null)?.closest('dialog[open], [role="dialog"]')) return;
-      if (menuOpen) setMenuOpen(false);
-      else changeMode('cursor');
+      if (menuOpen) {
+        setMenuOpen(false);
+        pickerBtn.current?.focus();
+      } else changeMode('cursor');
     }
     window.addEventListener('keydown', escape);
     return () => window.removeEventListener('keydown', escape);
@@ -873,9 +893,14 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   }
 
   function select(index?: number) {
+    if (colorTimer.current !== undefined) {
+      window.clearTimeout(colorTimer.current);
+      colorTimer.current = undefined;
+    }
     paint.current.selected = !readOnly && (mode === 'edit' || mode === 'cursor') ? index : undefined;
     setSelected(index);
     setLabelDraft(index === undefined ? '' : paint.current.drawings[index]?.text ?? 'Etiket');
+    setColorDraft(undefined);
     redraw.current?.();
   }
 
@@ -982,6 +1007,17 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     const { width, height } = chart.paneSize(0);
     const items = paint.current.drawings;
     const activeIndex = paint.current.selected;
+    const range = chart.timeScale().getVisibleLogicalRange();
+    const probe = series.coordinateToPrice(0);
+    const geomKey = `${width}x${height}:${range?.from ?? ''}:${range?.to ?? ''}:${timeCtx.current.bars.length}:${timeCtx.current.interval}:${timeCtx.current.stock}:${probe ?? ''}`;
+    const cache = geometryCache.current;
+    function frameFor(item: Drawing) {
+      const cached = cache.get(item);
+      if (cached && cached.key === geomKey) return cached.frame;
+      const frame = geometry(chart, series, timeCtx.current, item, width, height);
+      cache.set(item, { key: geomKey, frame });
+      return frame;
+    }
     function nearestHandle(frame: Geometry) {
       let best: { key: Anchor; dist: number } | undefined;
       for (const key of anchorKeys) {
@@ -993,7 +1029,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       return best;
     }
     if (activeIndex !== undefined && items[activeIndex]) {
-      const frame = geometry(chart, series, timeCtx.current, items[activeIndex], width, height);
+      const frame = frameFor(items[activeIndex]);
       const nearest = nearestHandle(frame);
       if (nearest) {
         const { a, b } = frame.anchors;
@@ -1007,7 +1043,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     }
     for (let index = items.length - 1; index >= 0; index--) {
       if (index === activeIndex) continue;
-      const frame = geometry(chart, series, timeCtx.current, items[index], width, height);
+      const frame = frameFor(items[index]);
       if (hitDrawing(frame, cursor, textContext.current) || nearestHandle(frame)) return { index };
     }
     return undefined;
@@ -1054,17 +1090,39 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     const insideIgnoredUi = (target: EventTarget | null) =>
       target instanceof Element && Boolean(target.closest('.drawing-inspector, .chart-legend, .axis-alarm, .chart-latest, button, select, input'));
 
+    let hoverFrame = 0;
+    let pendingHover: { clientX: number; clientY: number; target: EventTarget | null } | undefined;
+    const cancelHover = () => {
+      if (hoverFrame) {
+        window.cancelAnimationFrame(hoverFrame);
+        hoverFrame = 0;
+      }
+      pendingHover = undefined;
+    };
+    const startDragWindowListeners = () => {
+      window.addEventListener('pointermove', onWindowPointerMove);
+      window.addEventListener('pointerup', onWindowPointerUp);
+      window.addEventListener('pointercancel', onWindowPointerCancel);
+    };
+    const stopDragWindowListeners = () => {
+      window.removeEventListener('pointermove', onWindowPointerMove);
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerCancel);
+    };
+
     function onHostPointerDown(event: globalThis.PointerEvent) {
       if (event.button !== 0 || !event.isPrimary || insideIgnoredUi(event.target)) return;
       const cursor = panePoint(event.clientX, event.clientY);
       if (!cursor) return;
       const match = hitRef.current(cursor);
       if (match) {
+        cancelHover();
         event.preventDefault();
         event.stopPropagation();
         selectRef.current(match.index);
         drag.current = { ...match, pointer: event.pointerId, start: cursor, drawing: paint.current.drawings[match.index] };
         setHostCursor('dragging');
+        startDragWindowListeners();
         try { host.setPointerCapture(event.pointerId); } catch {}
       } else if (paint.current.selected !== undefined) {
         selectRef.current(undefined);
@@ -1090,6 +1148,30 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     function blockChartDragMove(event: MouseEvent | TouchEvent) {
       if (drag.current) event.stopPropagation();
     }
+    function onHostHoverMove(event: globalThis.PointerEvent) {
+      if (!event.isPrimary || drag.current) return;
+      if (insideIgnoredUi(event.target) || !paint.current.drawings.length) {
+        cancelHover();
+        setHostCursor('');
+        return;
+      }
+      pendingHover = { clientX: event.clientX, clientY: event.clientY, target: event.target };
+      if (!hoverFrame) {
+        hoverFrame = window.requestAnimationFrame(() => {
+          hoverFrame = 0;
+          const next = pendingHover;
+          pendingHover = undefined;
+          if (!next || drag.current) return;
+          if (!(next.target instanceof Node) || !host.contains(next.target)) {
+            setHostCursor('');
+            return;
+          }
+          const cursor = panePoint(next.clientX, next.clientY);
+          const match = cursor ? hitRef.current(cursor) : undefined;
+          setHostCursor(match?.anchor ? 'anchor' : match ? 'hover' : '');
+        });
+      }
+    }
     function onWindowPointerMove(event: globalThis.PointerEvent) {
       if (!event.isPrimary) return;
       const movement = drag.current;
@@ -1098,20 +1180,12 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
         const next = movedDrawing(chart, series, timeCtx.current, movement, cursor);
         if (next) paint.current.draft = next;
         redraw.current?.();
-        return;
       }
-      if (drag.current) return;
-      if (!(event.target instanceof Node) || !host.contains(event.target) || insideIgnoredUi(event.target) || !paint.current.drawings.length) {
-        setHostCursor('');
-        return;
-      }
-      const cursor = panePoint(event.clientX, event.clientY);
-      const match = cursor ? hitRef.current(cursor) : undefined;
-      setHostCursor(match?.anchor ? 'anchor' : match ? 'hover' : '');
     }
     function finishDrag(event: globalThis.PointerEvent, save: boolean) {
       const movement = drag.current;
       if (movement?.pointer !== event.pointerId) return;
+      stopDragWindowListeners();
       const draft = paint.current.draft;
       if (save && draft && anchorKeys.some(key => {
         const before = movement.drawing[key];
@@ -1128,27 +1202,28 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     }
     function onWindowPointerUp(event: globalThis.PointerEvent) { finishDrag(event, true); }
     function onWindowPointerCancel(event: globalThis.PointerEvent) { finishDrag(event, false); }
-    function onHostLeave() { if (!drag.current) setHostCursor(''); }
+    function onHostLeave() {
+      cancelHover();
+      if (!drag.current) setHostCursor('');
+    }
 
     host.addEventListener('pointerdown', onHostPointerDown, true);
+    host.addEventListener('pointermove', onHostHoverMove);
     host.addEventListener('mousedown', blockChartPan, true);
     host.addEventListener('touchstart', blockChartPan, { capture: true, passive: false });
     host.addEventListener('pointerleave', onHostLeave);
     window.addEventListener('mousemove', blockChartDragMove, true);
     window.addEventListener('touchmove', blockChartDragMove, true);
-    window.addEventListener('pointermove', onWindowPointerMove);
-    window.addEventListener('pointerup', onWindowPointerUp);
-    window.addEventListener('pointercancel', onWindowPointerCancel);
     return () => {
+      cancelHover();
+      stopDragWindowListeners();
       host.removeEventListener('pointerdown', onHostPointerDown, true);
+      host.removeEventListener('pointermove', onHostHoverMove);
       host.removeEventListener('mousedown', blockChartPan, true);
       host.removeEventListener('touchstart', blockChartPan, true);
       host.removeEventListener('pointerleave', onHostLeave);
       window.removeEventListener('mousemove', blockChartDragMove, true);
       window.removeEventListener('touchmove', blockChartDragMove, true);
-      window.removeEventListener('pointermove', onWindowPointerMove);
-      window.removeEventListener('pointerup', onWindowPointerUp);
-      window.removeEventListener('pointercancel', onWindowPointerCancel);
       setHostCursor('');
     };
   }, [chart, series, host, mode, readOnly]);
@@ -1167,7 +1242,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       setMessage(undefined);
       setAnchors([anchor]);
       rulerPreview(anchor, cursor);
-      event.currentTarget.setPointerCapture(event.pointerId);
+      try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
       return;
     }
     if (mode === 'edit') {
@@ -1175,7 +1250,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       select(match?.index);
       if (match) {
         drag.current = { ...match, pointer: event.pointerId, start: cursor, drawing: paint.current.drawings[match.index] };
-        event.currentTarget.setPointerCapture(event.pointerId);
+        try { event.currentTarget.setPointerCapture(event.pointerId); } catch {}
         event.currentTarget.style.cursor = 'grabbing';
       }
       return;
@@ -1277,7 +1352,29 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       {drawings.map((item, index) => <option key={index} value={index}>{tools[item.tool]?.label ?? 'Çizim'} {index + 1}</option>)}
     </select>
     {drawing && selected !== undefined && <>
-      <input className="drawing-color" type="color" title="Çizim rengi" aria-label="Çizim rengi" value={drawing.color ?? defaultColor(drawing.tool)} onChange={event => update(selected, { color: event.target.value })} />
+      <input className="drawing-color" type="color" title="Çizim rengi" aria-label="Çizim rengi" value={colorDraft ?? drawing.color ?? defaultColor(drawing.tool)} onChange={event => {
+        const nextColor = event.target.value;
+        setColorDraft(nextColor);
+        paint.current.draft = { ...(paint.current.draft ?? drawing), color: nextColor };
+        redraw.current?.();
+        if (colorTimer.current !== undefined) window.clearTimeout(colorTimer.current);
+        colorTimer.current = window.setTimeout(() => {
+          colorTimer.current = undefined;
+          paint.current.draft = undefined;
+          update(selected, { color: nextColor });
+          setColorDraft(undefined);
+        }, 150);
+      }} onBlur={() => {
+        if (colorTimer.current !== undefined) {
+          window.clearTimeout(colorTimer.current);
+          colorTimer.current = undefined;
+        }
+        if (colorDraft !== undefined) {
+          paint.current.draft = undefined;
+          update(selected, { color: colorDraft });
+          setColorDraft(undefined);
+        }
+      }} />
       <select title="Çizgi kalınlığı" aria-label="Çizgi kalınlığı" value={drawing.width ?? 1} onChange={event => update(selected, { width: Number(event.target.value) as 1 | 2 | 3 })}>
         <option value={1}>1 px</option><option value={2}>2 px</option><option value={3}>3 px</option>
       </select>
@@ -1291,7 +1388,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     {createPortal(<div className="drawing-dock" aria-label="Çizim araçları" onKeyDown={shortcuts} onContextMenu={event => event.stopPropagation()}>
       <button className={`tool ${mode === 'cursor' ? 'active' : ''}`} type="button" aria-pressed={mode === 'cursor'} onClick={() => changeMode('cursor')} title="İmleç (Esc)" aria-label="İmleç"><Crosshair size={17} /></button>
       <div className="drawing-picker" ref={menu}>
-        <button className={`tool ${currentTool || menuOpen ? 'active' : ''}`} type="button" aria-expanded={menuOpen} aria-controls={menuId} onClick={() => setMenuOpen(open => !open)} title={currentTool?.label ?? 'Çizim araçları'} aria-label="Çizim araçlarını aç"><ToolIcon size={17} /><ChevronRight size={8} className="drawing-picker-arrow" /></button>
+        <button ref={pickerBtn} className={`tool ${currentTool || menuOpen ? 'active' : ''}`} type="button" aria-expanded={menuOpen} aria-controls={menuId} onClick={() => setMenuOpen(open => !open)} title={currentTool?.label ?? 'Çizim araçları'} aria-label="Çizim araçlarını aç"><ToolIcon size={17} /><ChevronRight size={8} className="drawing-picker-arrow" /></button>
         {menuOpen && <div className="drawing-menu" id={menuId} role="group" aria-label="Çizim türleri">
           {groups.map(([name, keys]) => <div key={name} role="group" aria-label={name}>
             <strong>{name}</strong>

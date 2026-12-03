@@ -1,3 +1,30 @@
-TradingView Lightweight Charts™
+Crocodile Studio — Üçüncü Parti Yazılım Bildirimleri ve Lisansları (Third-Party Notices)
+================================================================================
 
-Copyright (c) 2025 TradingView, Inc. https://www.tradingview.com/
+Bu belge Crocodile Studio masaüstü ve web uygulamasında kullanılan başlıca açık
+kaynaklı bileşenlere ait telif hakkı bildirimlerini ve lisans bilgilerini içerir.
+Tam paket lisans metinleri sürüm paketinde `studio/licenses/` altında bulunur.
+
+Frontend Bileşenleri
+--------------------
+1. TradingView Lightweight Charts™ (`lightweight-charts`) — Apache-2.0
+   Copyright (c) 2025 TradingView, Inc. https://www.tradingview.com/
+
+2. fancy-canvas — MIT
+   Grafik alt katmanı çizim yardımcısı (tam lisans: `studio/licenses/fancy-canvas.txt`).
+
+3. React (`react`, `react-dom`, `scheduler`) — MIT
+   Copyright (c) Meta Platforms, Inc. and affiliates.
+
+4. Lucide (`lucide-react`) — ISC
+   Copyright (c) 2024 Lucide Contributors.
+
+5. Vite & TypeScript (geliştirme/derleme araçları) — MIT / Apache-2.0
+
+Backend & Masaüstü Bileşenleri
+------------------------------
+- Crocodile Engine (`crocodile`) — Proje içi piyasa veri motoru (`LICENSE`)
+- FastAPI (`fastapi`), Pydantic (`pydantic`), DuckDB (`duckdb`), Polars (`polars`) — MIT
+- Uvicorn (`uvicorn`), HTTPX (`httpx`), websockets (`websockets`), NumPy (`numpy`), pywebview (`pywebview`) — BSD-3-Clause
+- exchange-calendars (`exchange-calendars`), tzdata (`tzdata`) — Apache-2.0
+- certifi (`certifi`) — MPL-2.0

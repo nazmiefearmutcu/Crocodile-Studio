@@ -2,6 +2,7 @@ import type {
   IChartApi, IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesApi, ISeriesPrimitive,
   SeriesAttachedParameter, SeriesType, UTCTimestamp,
 } from 'lightweight-charts';
+import { lowerBound } from './binary-search';
 
 export type IndicatorFillOptions = {
   band?: { lower: number; upper: number; color: string };
@@ -28,17 +29,6 @@ export type IndicatorFillPoint = {
   dir?: 1 | -1 | null;
 };
 type PanePoint = { x: number; upper: number; lower: number | null; dir?: 1 | -1 | null };
-
-function lowerBound(data: readonly IndicatorFillPoint[], time: number) {
-  let low = 0;
-  let high = data.length;
-  while (low < high) {
-    const middle = Math.floor((low + high) / 2);
-    if (data[middle].time < time) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-}
 
 function bandPath(
   context: CanvasRenderingContext2D,
@@ -237,6 +227,10 @@ function drawDots(
 /** Shade indicator ranges, clouds, dots, and threshold-clipped extreme lines without extra series. */
 export class IndicatorFill implements ISeriesPrimitive {
   private data: IndicatorFillPoint[] = [];
+  private dataVersion = 0;
+  private cachedVersion = -1;
+  private cachedRangeKey = '';
+  private cachedPoints: (PanePoint | null)[] = [];
   private visible = true;
   private redraw?: () => void;
   private readonly bgRenderer: IPrimitivePaneRenderer = {
@@ -279,6 +273,7 @@ export class IndicatorFill implements ISeriesPrimitive {
   /** All timestamps must be in ascending order. Use empty values for known gaps. */
   setData(data: readonly IndicatorFillPoint[]) {
     this.data = data.slice();
+    this.dataVersion++;
     this.redraw?.();
   }
 
@@ -287,10 +282,11 @@ export class IndicatorFill implements ISeriesPrimitive {
     if (!last || last.time < point.time) {
       this.data.push(point);
     } else {
-      const index = last.time === point.time ? this.data.length - 1 : lowerBound(this.data, point.time);
+      const index = last.time === point.time ? this.data.length - 1 : lowerBound(this.data, point.time, item => item.time);
       if (index < this.data.length && this.data[index].time === point.time) this.data[index] = point;
       else this.data.splice(index, 0, point);
     }
+    this.dataVersion++;
     this.redraw?.();
   }
 
@@ -304,9 +300,15 @@ export class IndicatorFill implements ISeriesPrimitive {
     const scale = this.chart.timeScale();
     const range = scale.getVisibleRange();
     if (!range || typeof range.from !== 'number' || typeof range.to !== 'number') return [];
+    const probeTop = this.series.coordinateToPrice(0);
+    const probeBottom = this.series.coordinateToPrice(100);
+    const rangeKey = `${range.from}:${range.to}:${scale.width()}:${probeTop ?? ''}:${probeBottom ?? ''}`;
+    if (this.cachedVersion === this.dataVersion && this.cachedRangeKey === rangeKey) {
+      return this.cachedPoints;
+    }
     // Keep one endpoint beyond the viewport on either side so the edge clips smoothly.
-    const start = Math.max(0, lowerBound(this.data, range.from) - 1);
-    const end = Math.min(this.data.length, lowerBound(this.data, range.to) + 2);
+    const start = Math.max(0, lowerBound(this.data, range.from, item => item.time) - 1);
+    const end = Math.min(this.data.length, lowerBound(this.data, range.to, item => item.time) + 2);
     const visible: (PanePoint | null)[] = [];
     for (let index = start; index < end; index++) {
       const { time, upper, lower, dir } = this.data[index];
@@ -316,6 +318,9 @@ export class IndicatorFill implements ISeriesPrimitive {
         ? { x, upper: y, lower: this.priceY(lower), dir }
         : null);
     }
+    this.cachedVersion = this.dataVersion;
+    this.cachedRangeKey = rangeKey;
+    this.cachedPoints = visible;
     return visible;
   }
 

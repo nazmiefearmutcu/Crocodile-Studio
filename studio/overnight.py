@@ -8,7 +8,7 @@ import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from zoneinfo import ZoneInfo
 
 from aiohttp import ClientError, ClientSession
@@ -16,12 +16,16 @@ from aiohttp import ClientError, ClientSession
 from crocodile.core.util.time import now_ns, rfc3339_to_ns
 from crocodile.equity.providers.alpaca.connector import AlpacaProvider
 
-if __package__:
+if TYPE_CHECKING:
     from .equity_live import stock_ticker
     from .market import NS_PER_SECOND, JsonObject
 else:
-    from equity_live import stock_ticker
-    from market import NS_PER_SECOND, JsonObject
+    if __package__:
+        from .equity_live import stock_ticker
+        from .market import NS_PER_SECOND, JsonObject
+    else:
+        from equity_live import stock_ticker
+        from market import NS_PER_SECOND, JsonObject
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _DELAY_SECONDS = 900
@@ -52,7 +56,13 @@ def _parse_bar(
         hour = datetime.fromtimestamp(time, _NEW_YORK).hour
         if 4 <= hour < 20:
             return None
-        opened, high, low, close, volume = (float(item[name]) for name in ("o", "h", "l", "c", "v"))
+        values: list[float] = []
+        for name in ("o", "h", "l", "c", "v"):
+            raw = item[name]
+            if isinstance(raw, bool):
+                return None
+            values.append(float(raw))
+        opened, high, low, close, volume = values
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
         return None
     if not (

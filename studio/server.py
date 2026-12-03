@@ -16,8 +16,10 @@ import urllib.error
 import urllib.request
 import webbrowser
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 from zipfile import BadZipFile
 
 import aiohttp
@@ -28,28 +30,55 @@ from crocodile import Settings, __version__
 from crocodile.core.schema.enums import Channel
 from crocodile.core.store.catalog import Catalog
 
-if __package__:
+if TYPE_CHECKING:
+    from . import STUDIO_VERSION
     from .alert_service import MONITOR_SECONDS, AlertMonitor, AlertStore
     from .bist_tradebook import TradebookError, import_tradebook
-    from .equity_live import StudioEquityLive
+    from .equity_live import StudioEquityLive, stock_ticker
     from .flow import LAKE_SECONDS, LIVE_SECONDS, MAX_LEVELS, historical_flow, latest_archive_flow
     from .live import StudioLive
-    from .market import INTERVALS, PAGE_SIZE, ApiError, MarketData, _spot_pair
+    from .market import INTERVALS, PAGE_SIZE, ApiError, JsonObject, MarketData, _spot_pair
     from .stock_delta import stock_volume_delta
     from .stock_stream import StudioStockStream
     from .stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
     from .strategy_data import run_strategy
 else:
-    from alert_service import MONITOR_SECONDS, AlertMonitor, AlertStore
-    from bist_tradebook import TradebookError, import_tradebook
-    from equity_live import StudioEquityLive
-    from flow import LAKE_SECONDS, LIVE_SECONDS, MAX_LEVELS, historical_flow, latest_archive_flow
-    from live import StudioLive
-    from market import INTERVALS, PAGE_SIZE, ApiError, MarketData, _spot_pair
-    from stock_delta import stock_volume_delta
-    from stock_stream import StudioStockStream
-    from stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
-    from strategy_data import run_strategy
+    if __package__:
+        from . import STUDIO_VERSION
+        from .alert_service import MONITOR_SECONDS, AlertMonitor, AlertStore
+        from .bist_tradebook import TradebookError, import_tradebook
+        from .equity_live import StudioEquityLive, stock_ticker
+        from .flow import (
+            LAKE_SECONDS,
+            LIVE_SECONDS,
+            MAX_LEVELS,
+            historical_flow,
+            latest_archive_flow,
+        )
+        from .live import StudioLive
+        from .market import INTERVALS, PAGE_SIZE, ApiError, JsonObject, MarketData, _spot_pair
+        from .stock_delta import stock_volume_delta
+        from .stock_stream import StudioStockStream
+        from .stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
+        from .strategy_data import run_strategy
+    else:
+        from __init__ import STUDIO_VERSION
+        from alert_service import MONITOR_SECONDS, AlertMonitor, AlertStore
+        from bist_tradebook import TradebookError, import_tradebook
+        from equity_live import StudioEquityLive, stock_ticker
+        from flow import (
+            LAKE_SECONDS,
+            LIVE_SECONDS,
+            MAX_LEVELS,
+            historical_flow,
+            latest_archive_flow,
+        )
+        from live import StudioLive
+        from market import INTERVALS, PAGE_SIZE, ApiError, JsonObject, MarketData, _spot_pair
+        from stock_delta import stock_volume_delta
+        from stock_stream import StudioStockStream
+        from stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
+        from strategy_data import run_strategy
 
 log = logging.getLogger(__name__)
 HOST = "127.0.0.1"
@@ -57,8 +86,23 @@ DEFAULT_PORT = 8787
 FROZEN = getattr(sys, "frozen", False)
 BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 USER_APP_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Crocodile Studio"
-DEFAULT_DIST = (BUNDLE_ROOT / "studio" / "dist") if FROZEN else (Path(__file__).resolve().parent / "dist")
-DEFAULT_STATE_DIR = (USER_APP_DIR / "studio-data") if FROZEN else (DEFAULT_DIST.parent.parent / "studio-data")
+DEFAULT_DIST = (
+    (BUNDLE_ROOT / "studio" / "dist") if FROZEN else (Path(__file__).resolve().parent / "dist")
+)
+DEFAULT_STATE_DIR = (
+    (USER_APP_DIR / "studio-data") if FROZEN else (DEFAULT_DIST.parent.parent / "studio-data")
+)
+INDEX_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self' ws: wss:; "
+    "font-src 'self' data:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
 MARKET = web.AppKey("market", MarketData)
 DATA_DIR = web.AppKey("data_dir", Path)
 DIST = web.AppKey("dist", Path)
@@ -73,7 +117,9 @@ BIST_IMPORT_LIMIT = 2 * 1024**3
 BIST_UPLOAD_CHUNK = 1024**2
 
 
-def _json(data: dict, *, status: int = 200, headers: dict[str, str] | None = None) -> web.Response:
+def _json(
+    data: JsonObject, *, status: int = 200, headers: dict[str, str] | None = None
+) -> web.Response:
     return web.json_response(
         data,
         status=status,
@@ -95,19 +141,22 @@ async def _local_requests(
     try:
         hosts = request.headers.getall("Host", [])
         sockname = request.transport.get_extra_info("sockname") if request.transport else None
-        allowed = {HOST, "localhost"}
-        if sockname:
-            allowed.update({f"{HOST}:{sockname[1]}", f"localhost:{sockname[1]}"})
+        if sockname and sockname[1] != 80:
+            allowed = {f"{HOST}:{sockname[1]}", f"localhost:{sockname[1]}"}
+        else:
+            allowed = {HOST, "localhost"}
         if len(hosts) != 1 or hosts[0].lower() not in allowed:
             raise ApiError(
                 403, "invalid_host", "Crocodile Studio yalnızca yerel bağlantıları kabul eder."
             )
         if request.method in {"POST", "PATCH", "DELETE"}:
-            origin = request.headers.get("Origin")
+            origins = request.headers.getall("Origin", [])
             fetch_site = request.headers.get("Sec-Fetch-Site")
             if (
-                origin is not None and origin.lower() != f"http://{hosts[0].lower()}"
-            ) or fetch_site not in (None, "same-origin", "none"):
+                len(origins) > 1
+                or (origins and origins[0].lower() != f"http://{hosts[0].lower()}")
+                or fetch_site not in (None, "same-origin", "none")
+            ):
                 raise ApiError(403, "invalid_origin", "İstek bu çalışma alanından gelmeli.")
         return await handler(request)
     except ApiError as exc:
@@ -169,9 +218,11 @@ async def _live_session(app: web.Application) -> AsyncIterator[None]:
 
 async def _pipe_socket(
     request: web.Request,
-    subscription: AsyncIterator[asyncio.Queue[dict]],
+    subscription: AbstractAsyncContextManager[asyncio.Queue[JsonObject]],
 ) -> web.WebSocketResponse:
     socket = web.WebSocketResponse(heartbeat=20, max_msg_size=1024)
+    if not socket.can_prepare(request).ok:
+        raise ApiError(400, "websocket_required", "WebSocket bağlantısı gerekli.")
     async with subscription as queue:
         await socket.prepare(request)
 
@@ -179,7 +230,9 @@ async def _pipe_socket(
             while not socket.closed:
                 event = await queue.get()
                 try:
-                    await socket.send_json(event)
+                    await socket.send_json(
+                        event, dumps=lambda value: json.dumps(value, allow_nan=False)
+                    )
                     if event.get("reason") == "provider_unavailable":
                         return
                 finally:
@@ -191,7 +244,11 @@ async def _pipe_socket(
 
         tasks = (asyncio.create_task(push()), asyncio.create_task(receive()))
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                exc = task.exception()
+                if exc is not None and not isinstance(exc, (ConnectionError, aiohttp.ClientError)):
+                    log.warning("Studio WebSocket task ended with error", exc_info=exc)
         finally:
             for task in tasks:
                 task.cancel()
@@ -200,15 +257,30 @@ async def _pipe_socket(
     return socket
 
 
-async def _stream(request: web.Request) -> web.WebSocketResponse:
-    if request.headers.get("Origin") not in (None, f"http://{request.host}"):
+def _check_ws_origin(request: web.Request) -> None:
+    origins = request.headers.getall("Origin", [])
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if (
+        len(origins) > 1
+        or (origins and origins[0].lower() != f"http://{request.host.lower()}")
+        or fetch_site not in (None, "same-origin", "none")
+    ):
         raise ApiError(403, "invalid_origin", "Akışı bu çalışma alanından aç.")
+
+
+async def _stream(request: web.Request) -> web.WebSocketResponse:
+    _check_ws_origin(request)
     symbol = _symbol(request)
     if request.query.get("mode") == "stock":
+        equity = request.app[EQUITY_LIVE]
+        use_equity = (
+            request.query.get("provider") != "yahoo"
+            and equity.configured
+            and not equity.rejected
+            and stock_ticker(symbol) is not None
+        )
         subscription = (
-            request.app[STOCK_STREAM].subscribe(symbol)
-            if request.query.get("provider") == "yahoo" or not request.app[EQUITY_LIVE].configured
-            else request.app[EQUITY_LIVE].subscribe(symbol)
+            equity.subscribe(symbol) if use_equity else request.app[STOCK_STREAM].subscribe(symbol)
         )
     else:
         _spot_pair(symbol)
@@ -222,8 +294,7 @@ async def _stream(request: web.Request) -> web.WebSocketResponse:
 
 
 async def _stock_stream(request: web.Request) -> web.WebSocketResponse:
-    if request.headers.get("Origin") not in (None, f"http://{request.host}"):
-        raise ApiError(403, "invalid_origin", "Akışı bu çalışma alanından aç.")
+    _check_ws_origin(request)
     return await _pipe_socket(request, request.app[STOCK_STREAM].subscribe(_symbol(request)))
 
 
@@ -238,16 +309,18 @@ async def _body(request: web.Request) -> object:
 
 async def _alerts(request: web.Request) -> web.Response:
     monitor = request.app[ALERTS]
+    snapshot = await asyncio.to_thread(monitor.store.snapshot)
     return _json(
         {
-            **monitor.store.snapshot(),
+            **snapshot,
             "monitor": {"lastCycleAt": monitor.last_cycle, "intervalSeconds": MONITOR_SECONDS},
         }
     )
 
 
 async def _add_alert(request: web.Request) -> web.Response:
-    rule = request.app[ALERTS].store.insert(await _body(request))
+    payload = await _body(request)
+    rule = await asyncio.to_thread(request.app[ALERTS].store.insert, payload)
     return _json({"rule": rule}, status=201)
 
 
@@ -255,18 +328,21 @@ async def _toggle_alert(request: web.Request) -> web.Response:
     body = await _body(request)
     if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
         raise ApiError(400, "invalid_alert", "Alarm durumunu seç.")
-    request.app[ALERTS].store.set_enabled(request.match_info["identifier"], body["enabled"])
+    await asyncio.to_thread(
+        request.app[ALERTS].store.set_enabled, request.match_info["identifier"], body["enabled"]
+    )
     return _json({"ok": True})
 
 
 async def _delete_alert(request: web.Request) -> web.Response:
-    request.app[ALERTS].store.delete(request.match_info["identifier"])
+    await asyncio.to_thread(request.app[ALERTS].store.delete, request.match_info["identifier"])
     return _json({"ok": True})
 
 
 async def _import_alerts(request: web.Request) -> web.Response:
     body = await _body(request)
-    request.app[ALERTS].store.import_legacy(body.get("rules") if isinstance(body, dict) else None)
+    entries = body.get("rules") if isinstance(body, dict) else None
+    await asyncio.to_thread(request.app[ALERTS].store.import_legacy, entries)
     return _json({"ok": True})
 
 
@@ -363,6 +439,7 @@ async def _health(request: web.Request) -> web.Response:
         {
             "engine": "Crocodile",
             "version": __version__,
+            "studioVersion": STUDIO_VERSION,
             "lake": await request.app[MARKET].has_lake(),
             "equityLive": equity.feed if equity.configured else None,
             "stockStream": "yahoo",
@@ -396,19 +473,25 @@ async def _bars(request: web.Request) -> web.Response:
         if before is None
         else _integer(
             before,
-            -9_223_372_037,
-            9_223_372_037,
+            -9_223_372_036,
+            9_223_372_036,
             "before",
             "Sayfalama zamanı Unix saniyesi olmalı.",
         )
     )
     market = request.app[MARKET]
     if mode == "stock":
-        return _json(await stock_bars(
-            market, symbol, interval, limit, cutoff,
-            include_open=request.query.get("includeOpen") == "1",
-            extended=request.query.get("extended") == "1",
-        ))
+        return _json(
+            await stock_bars(
+                market,
+                symbol,
+                interval,
+                limit,
+                cutoff,
+                include_open=request.query.get("includeOpen") == "1",
+                extended=request.query.get("extended") == "1",
+            )
+        )
     if mode == "live" and cutoff is None and request.query.get("reconcile") == "1":
         return _json(await market.bars(symbol, interval, limit, mode, None, reconcile=True))
     return _json(await market.bars(symbol, interval, limit, mode, cutoff))
@@ -426,8 +509,8 @@ async def _volume_delta(request: web.Request) -> web.Response:
     if interval not in INTERVALS:
         raise ApiError(400, "invalid_interval", "Desteklenen bir zaman aralığı seçin.")
     message = "Hacim deltası için geçerli bir tarih aralığı seçin."
-    start = _integer(request.query.get("start", ""), 0, 9_223_372_037, "start", message)
-    end = _integer(request.query.get("end", ""), start, 9_223_372_037, "end", message)
+    start = _integer(request.query.get("start", ""), 0, 9_223_372_036, "start", message)
+    end = _integer(request.query.get("end", ""), start, 9_223_372_036, "end", message)
     return _json(
         await stock_volume_delta(
             request.app[MARKET], symbol, interval, start, end, state_dir=request.app[STATE_DIR]
@@ -442,10 +525,11 @@ async def _import_bist_delta(request: web.Request) -> web.Response:
     ):
         raise ApiError(415, "invalid_type", "BIST işlem defteri ZIP veya CSV dosyası seçin.")
     symbol = _symbol(request).strip().upper()
-    if not re.fullmatch(r"[A-Z0-9]{1,20}(?:@XIST)?", symbol):
+    if not re.fullmatch(r"[A-Z][A-Z0-9]{0,19}(?:@XIST)?", symbol):
         raise ApiError(400, "invalid_symbol", "Geçerli bir BIST pay sembolü girin.")
     filename = request.query.get("filename", "")
-    if not re.fullmatch(r"PP_GUNICI?ISLEM\.M\.[0-9]{6}\.(zip|csv)", filename, re.IGNORECASE):
+    fn_match = re.fullmatch(r"PP_GUNICII?SLEM\.M\.([0-9]{6})\.(zip|csv)", filename, re.IGNORECASE)
+    if fn_match is None or not 1 <= int(fn_match[1][4:]) <= 12 or int(fn_match[1][:4]) < 2015:
         raise ApiError(
             400, "invalid_filename", "BIST aylık işlem defteri ZIP veya CSV dosyası seçin."
         )
@@ -459,18 +543,27 @@ async def _import_bist_delta(request: web.Request) -> web.Response:
     state_dir = request.app[STATE_DIR]
     async with slot:
         state_dir.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix="bist-import-", dir=state_dir) as batch:
+        with TemporaryDirectory(
+            prefix="bist-import-", dir=state_dir, ignore_cleanup_errors=True
+        ) as batch:
             uploaded = Path(batch) / "tradebook"
             length = 0
+            deadline = asyncio.get_running_loop().time() + 600.0
             with uploaded.open("wb") as target:
                 try:
-                    while chunk := await asyncio.wait_for(
-                        request.content.read(BIST_UPLOAD_CHUNK), 30
-                    ):
+                    while True:
+                        remaining = deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            raise TimeoutError
+                        chunk = await asyncio.wait_for(
+                            request.content.read(BIST_UPLOAD_CHUNK), min(30.0, remaining)
+                        )
+                        if not chunk:
+                            break
                         length += len(chunk)
                         if length > BIST_IMPORT_LIMIT:
                             raise ApiError(413, "bist_file_too_large", limit_message)
-                        target.write(chunk)
+                        await asyncio.to_thread(target.write, chunk)
                 except TimeoutError as exc:
                     raise ApiError(
                         408, "bist_upload_timeout", "İşlem dosyası yüklemesi durdu."
@@ -502,7 +595,7 @@ async def _assets(request: web.Request) -> web.Response:
     return _json(await asset_board(request.app[MARKET], request.query.get("kind", "stock")))
 
 
-def _archive_records(data_dir: Path, channel: Channel | None, symbol: str) -> dict:
+def _archive_records(data_dir: Path, channel: Channel | None, symbol: str) -> JsonObject:
     with Catalog(data_dir) as catalog:
         present = catalog.list_channels()
         classes = [{"id": item.value, "available": item.value in present} for item in Channel]
@@ -518,10 +611,20 @@ def _archive_records(data_dir: Path, channel: Channel | None, symbol: str) -> di
             except duckdb.CatalogException:
                 # An empty partition appears in list_channels before its first Parquet file.
                 data = None
+            except duckdb.Error as exc:
+                raise ApiError(400, "archive_query_failed", "Arşiv kanalı sorgulanamadı.") from exc
             if data is not None:
                 rows = json.loads(data.write_json())
                 for row in rows:
-                    for field in ("local_ts", "exchange_ts", "ts"):
+                    for field in (
+                        "local_ts",
+                        "exchange_ts",
+                        "ts",
+                        "source_ts",
+                        "expiry",
+                        "funding_timestamp",
+                        "event_ts",
+                    ):
                         if type(row.get(field)) is int:
                             row[field] = str(row[field])
         return {"channels": classes, "rows": rows}
@@ -591,7 +694,13 @@ async def _index(request: web.Request) -> web.Response:
         body=index,
         content_type="text/html",
         charset="utf-8",
-        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": INDEX_CSP,
+        },
     )
 
 
@@ -654,11 +763,12 @@ def create_app(
 def _probe_existing_studio(host: str, port: int) -> bool:
     """Return True if a Crocodile Studio instance is already answering on host:port."""
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=0.8) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://{host}:{port}/api/health", timeout=0.8) as resp:
             if resp.status != 200:
                 return False
             payload = json.loads(resp.read().decode("utf-8"))
-            return payload.get("engine") == "Crocodile"
+            return bool(payload.get("engine") == "Crocodile")
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
         return False
 
@@ -705,7 +815,7 @@ def main() -> None:
             "\n".join(
                 [
                     "==============================================",
-                    "  Crocodile Studio 0.15.0 (Engine 0.6.0)",
+                    f"  Crocodile Studio {STUDIO_VERSION} (Engine {__version__})",
                     f"  Adres : {url}",
                     f"  Veri  : {args.state_dir or DEFAULT_STATE_DIR}",
                     "  Kapatmak icin bu pencereyi kapatin (Ctrl+C)",

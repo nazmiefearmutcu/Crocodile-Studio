@@ -1,7 +1,8 @@
-import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
+import noticeText from '../NOTICE?raw';
 import type { Mode } from './data';
 import { defaultFlowOptions, flowPeriods, type FlowOptions } from './flow-options';
+import { ModalDialog } from './ModalDialog';
 
 export type SourcePreference = Mode | 'auto';
 
@@ -10,12 +11,8 @@ export function Settings({ preference, setPreference, flow, setFlow, close, equi
   flow: FlowOptions; setFlow: (value: FlowOptions) => void; close: () => void;
   equityLive?: 'iex' | 'sip' | null;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog ref={ref} onCancel={close} className="dialog settings-drawer" aria-label="Ayarlar" onClick={event => {
-    if (event.target === event.currentTarget && event.clientX < event.currentTarget.getBoundingClientRect().left) close();
-  }}>
-    <div className="dialog-title"><div><h2>Ayarlar</h2><p>Crocodile Studio 0.15.0</p></div><button className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
+  return <ModalDialog className="dialog settings-drawer" ariaLabel="Ayarlar" onClose={close}>
+    <div className="dialog-title"><div><h2>Ayarlar</h2><p>Crocodile Studio {__STUDIO_VERSION__}</p></div><button type="button" className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
     <div className="settings-body">
       <label className="alert-form-item">Veri kaynağı <select aria-label="Veri kaynağı tercihi" value={preference} onChange={event => setPreference(event.target.value as SourcePreference)}>
         <option value="auto">Otomatik</option><option value="live">Binance Spot</option><option value="stock">Hisse piyasaları</option><option value="lake">Crocodile arşivi</option>
@@ -33,6 +30,10 @@ export function Settings({ preference, setPreference, flow, setFlow, close, equi
       </div>
       <label className="alert-form-item">Arşiv sağlayıcısı <input value={flow.archiveSource} maxLength={64} placeholder="Otomatik"
         onChange={event => setFlow({ ...flow, archiveSource: event.target.value })} /></label>
+      <details className="notice-details">
+        <summary>Üçüncü parti lisanslar ve bildirimler (NOTICE)</summary>
+        <pre className="notice-text">{noticeText}</pre>
+      </details>
     </div>
-  </dialog>;
+  </ModalDialog>;
 }

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any, cast
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,12 +25,14 @@ STUDIO_FILES = (
     "package.json",
     "package-lock.json",
     "tsconfig.json",
+    "tsconfig.test.json",
     "vite.config.js",
 )
 DEPENDENCY_LICENSES = ("lightweight-charts", "lucide-react", "react", "react-dom", "scheduler")
 REQUIRED = {
     "src/crocodile/__init__.py",
     "studio/BASLAT.cmd",
+    "studio/NOTICE",
     "studio/dist/index.html",
     "studio/dist/favicon.svg",
     "studio/package.json",
@@ -62,6 +65,7 @@ def checked_name(name: str) -> str:
         lower = part.casefold()
         if (
             not part
+            or part in {".", ".."}
             or part != part.rstrip(". ")
             or "\\" in part
             or ":" in part
@@ -117,7 +121,7 @@ def zip_member(archive: ZipFile, name: str, body: bytes) -> None:
     archive.writestr(info, body, compress_type=ZIP_DEFLATED, compresslevel=9)
 
 
-def verify_release(archive_path: Path) -> dict:
+def verify_release(archive_path: Path) -> dict[str, Any]:
     with ZipFile(archive_path) as archive:
         names: set[str] = set()
         casefolded: set[str] = set()
@@ -147,7 +151,7 @@ def verify_release(archive_path: Path) -> dict:
             raise ValueError("ZIP members differ from the release manifest")
         for name, expected in sorted(hashes.items()):
             with archive.open(PREFIX + name) as body:
-                if hashlib.file_digest(body, "sha256").hexdigest() != expected:
+                if hashlib.file_digest(cast(Any, body), "sha256").hexdigest() != expected:
                     raise ValueError(f"SHA-256 mismatch: {name}")
         package = json.loads(archive.read(PREFIX + "studio/package.json"))
         if manifest.get("studioVersion") != package["version"]:
@@ -155,7 +159,7 @@ def verify_release(archive_path: Path) -> dict:
     return manifest
 
 
-def build_release(root: Path, destination: Path) -> dict:
+def build_release(root: Path, destination: Path) -> dict[str, Any]:
     root = root.resolve()
     destination = destination.absolute()
     if destination.exists() or destination.is_symlink():

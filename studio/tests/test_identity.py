@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import aiohttp
+import pytest
 from studio.equity_live import stock_event
 from studio.identity import binance_spot_feed
 from studio.market import MarketData, Symbol
@@ -11,10 +15,12 @@ from crocodile.core.schema.enums import AssetClass, Side
 from crocodile.core.schema.records import Quote, Trade
 
 
-async def test_binance_rest_bars_and_ticker_share_spot_stream_identity(monkeypatch, tmp_path):
+async def test_binance_rest_bars_and_ticker_share_spot_stream_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     opened_ms = 1_795_455_600_000
 
-    async def fake_request(endpoint, params):
+    async def fake_request(endpoint: str, params: dict[str, Any]) -> Any:
         if endpoint == "klines":
             return [
                 [
@@ -46,7 +52,7 @@ async def test_binance_rest_bars_and_ticker_share_spot_stream_identity(monkeypat
             }
         ]
 
-    async def catalog():
+    async def catalog() -> dict[str, Symbol]:
         return {"BTCUSDT": Symbol("binance:BTCUSDT", "BTC/USDT", "Binance", "crypto", "USDT")}
 
     async with aiohttp.ClientSession() as session:
@@ -76,20 +82,38 @@ async def test_binance_rest_bars_and_ticker_share_spot_stream_identity(monkeypat
     assert "sourceTimeNs" not in ticker  # Rolling ticker closeTime is not a trade stamp.
 
 
-def test_alpaca_execution_and_quote_preserve_nanos_and_entitled_scope():
+def test_alpaca_execution_and_quote_preserve_nanos_and_entitled_scope() -> None:
     stamp = 1_795_455_601_123_456_789
-    header = dict(
-        source="alpaca",
-        symbol="NVDA",
-        symbol_raw="NVDA",
-        source_ts=stamp,
-        local_ts=stamp + 2_000_000,
-        asset_class=AssetClass.EQUITY,
-    )
     execution = stock_event(
-        Trade(id="9", price=101.5, amount=3, side=Side.UNKNOWN, **header), "iex"
+        Trade(
+            source="alpaca",
+            symbol="NVDA",
+            symbol_raw="NVDA",
+            source_ts=stamp,
+            local_ts=stamp + 2_000_000,
+            asset_class=AssetClass.EQUITY,
+            id="9",
+            price=101.5,
+            amount=3,
+            side=Side.UNKNOWN,
+        ),
+        "iex",
     )
-    quote = stock_event(Quote(bid_px=101, bid_sz=10, ask_px=102, ask_sz=10, **header), "sip")
+    quote = stock_event(
+        Quote(
+            source="alpaca",
+            symbol="NVDA",
+            symbol_raw="NVDA",
+            source_ts=stamp,
+            local_ts=stamp + 2_000_000,
+            asset_class=AssetClass.EQUITY,
+            bid_px=101,
+            bid_sz=10,
+            ask_px=102,
+            ask_sz=10,
+        ),
+        "sip",
+    )
 
     assert execution is not None and quote is not None
     assert execution["sourceTimeNs"] == quote["sourceTimeNs"] == str(stamp)

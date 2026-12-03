@@ -78,6 +78,8 @@
   outline: none;
 }
 
+.drawing-gate:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
 .drawing-gate-edit { cursor: default; }
 
 .drawing-tip, .drawing-inspector {

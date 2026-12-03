@@ -164,11 +164,18 @@ def test_target_exactly_touched_on_entry_bar_fills() -> None:
     assert trade["exitPrice"] == 110
 
 
-def test_entry_slippage_can_put_stop_past_the_open() -> None:
+def test_entry_bar_skips_phantom_gap_open_stop_out() -> None:
     settings = parse_settings(_settings(stopPct=1, slippagePct=5))
-    (trade,) = simulate([_bar(0, 100), _bar(60, 100)], settings, 0, 120)["trades"]
+    # Rallying/flat entry bar (low == open) skips phantom stop when stopPct < slippagePct.
+    res_rally = simulate([_bar(0, 100), _bar(60, 100, 105, high=106, low=100)], settings, 0, 120)
+    assert res_rally["trades"] == []
+    assert res_rally["openPosition"] is not None
+
+    # Moving below opening fills stop capped at opening
+    res_drop = simulate([_bar(0, 100), _bar(60, 100, 96, high=100, low=95)], settings, 0, 120)
+    (trade,) = res_drop["trades"]
     assert trade["reason"] == "stop"
-    assert trade["exitPrice"] == 95
+    assert trade["exitPrice"] <= 100 * 0.95 + 1e-9
 
 
 @pytest.mark.parametrize("allocation", [40, 100])
@@ -232,8 +239,8 @@ def test_flat_trade_with_no_costs_breaks_even() -> None:
     ("match", "price_operator", "unavailable", "enters"),
     [
         ("all", "lt", 0, False),
-        ("all", "gt", 2, False),
-        ("any", "lt", 2, False),
+        ("all", "gt", 1, False),
+        ("any", "lt", 1, False),
         ("any", "gt", 0, True),
     ],
 )
@@ -261,6 +268,8 @@ def test_max_bars_orders_exit_after_that_many_closes() -> None:
     assert trade["exitSignalTime"] == 120
     assert trade["exitTime"] == 180
     assert trade["exitPrice"] == 115
+    assert trade["barsHeld"] == 2
+    assert result["metrics"]["exposurePct"] == pytest.approx(60.0)
     assert result["openPosition"]["entryTime"] == 240
 
 
@@ -298,3 +307,102 @@ def test_unrepresentable_quantity_is_rejected_before_serialization() -> None:
         simulate([_bar(0, 1e-310), _bar(60, 100)], parse_settings(_settings()), 0, 120)
     assert error.value.status == 422
     assert error.value.code == "backtest_numeric_range"
+
+
+def test_quant_metrics_sharpe_expectancy_avg_win_loss_and_streaks() -> None:
+    # Trade 1: win (+20%), Trade 2: loss (-10%), Trade 3: loss (-10%)
+    bars = [
+        _bar(0, 100, 105),
+        _bar(60, 100, 100, high=120, low=99),
+        _bar(120, 100, 105),
+        _bar(180, 100, 100, high=101, low=90),
+        _bar(240, 100, 105),
+        _bar(300, 100, 100, high=101, low=90),
+    ]
+    settings = parse_settings(_settings(stopPct=10, takePct=20))
+    result = simulate(bars, settings, 0, 360, periods_per_year=252.0)
+    metrics = result["metrics"]
+    assert metrics["closedTrades"] == 3
+    assert metrics["avgWin"] == pytest.approx(200.0)
+    assert metrics["avgLoss"] == pytest.approx(114.0)  # 10% of 1200 + 10% of 1080 -> avg 114
+    assert metrics["expectancy"] == pytest.approx((200.0 - 228.0) / 3)
+    assert metrics["expectancyPct"] == pytest.approx((20.0 - 10.0 - 10.0) / 3)
+    assert metrics["maxConsecutiveLosses"] == 2
+    assert metrics["sharpeRatio"] is not None
+    # Exact analytical Sharpe check on the resulting curve
+    curve = result["curve"]
+    rets = [curve[i]["equity"] / curve[i - 1]["equity"] - 1.0 for i in range(1, len(curve))]
+    mean_r = sum(rets) / len(rets)
+    std_r = (sum((r - mean_r) ** 2 for r in rets) / (len(rets) - 1)) ** 0.5
+    assert metrics["sharpeRatio"] == pytest.approx(mean_r / std_r * (252.0**0.5))
+    json.dumps(result, allow_nan=False)
+
+
+def test_sharpe_zero_or_constant_returns_and_edge_outcomes() -> None:
+    # Zero trades -> flat equity -> sharpeRatio is None, expectancyPct is None
+    never_enter = parse_settings(_settings(entry=_group(_condition("close", "lt", 0))))
+    flat_res = simulate([_bar(0, 100), _bar(60, 101), _bar(120, 102)], never_enter, 0, 180)
+    assert flat_res["metrics"]["closedTrades"] == 0
+    assert flat_res["metrics"]["sharpeRatio"] is None
+    assert flat_res["metrics"]["expectancyPct"] is None
+    assert flat_res["metrics"]["profitFactor"] is None
+
+    # All losses -> profitFactor == 0.0, avgWin is None
+    loss_bars = [_bar(0, 100), _bar(60, 100, 80, low=75)]
+    loss_res = simulate(loss_bars, parse_settings(_settings(stopPct=10, closeAtEnd=True)), 0, 120)
+    assert loss_res["metrics"]["profitFactor"] == 0.0
+    assert loss_res["metrics"]["avgWin"] is None
+    assert loss_res["metrics"]["avgLoss"] == pytest.approx(100.0)
+
+    # Exact +1%/bar compounding -> float64 jitter (~1e-16) must not explode Sharpe to ~1e15.
+    comp_bars = [_bar(0, 99, 100)] + [
+        _bar((i + 1) * 60, 100 * (1.01**i), 100 * (1.01 ** (i + 1))) for i in range(6)
+    ]
+    comp_res = simulate(
+        comp_bars,
+        parse_settings(_settings()),
+        0,
+        420,
+        periods_per_year=252.0,
+    )
+    assert comp_res["metrics"]["sharpeRatio"] is None
+
+    # Tiny loss with huge gain (gains/losses -> inf) returns profitFactor=None instead of 422.
+    overflow_pf = simulate(
+        [
+            _bar(0, 1.0),
+            _bar(60, 1.0),
+            _bar(120, 1.0 - 1e-15),
+            _bar(180, 1.0),
+            _bar(240, 1e295),
+        ],
+        parse_settings(
+            _settings(
+                initialCapital=10,
+                closeAtEnd=True,
+                exit=_group(_condition("close", "lt", 10.0)),
+            )
+        ),
+        0,
+        300,
+    )
+    assert overflow_pf["metrics"]["closedTrades"] == 2
+    assert overflow_pf["metrics"]["profitFactor"] is None
+
+    # Last bar unavailable signal is NOT counted since no next bar exists to fill
+    missing_last = [
+        _bar(0, 100, 105),
+        _bar(60, 100, 105),
+        _bar(120, 100, 105, buyVolume=1, sellVolume=None),
+    ]
+    sig_res = simulate(
+        missing_last,
+        parse_settings(
+            _settings(
+                entry=_group(_condition("delta", "gt", 0)),
+            )
+        ),
+        0,
+        180,
+    )
+    assert sig_res["metrics"]["unavailableSignals"] == 2

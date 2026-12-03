@@ -1,20 +1,30 @@
 """Read stock volume delta from fully classified native archive candles."""
 
+# ruff: noqa: RUF001
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+import duckdb
 
 from crocodile import Catalog
 
-if __package__:
+if TYPE_CHECKING:
     from .bist_tradebook import BIST_SOURCE, read_tradebook_delta
-    from .market import NS_PER_SECOND, JsonObject, MarketData
+    from .market import NS_PER_SECOND, ApiError, JsonObject, MarketData
     from .stocks import LISTED_KINDS, _selection
 else:
-    from bist_tradebook import BIST_SOURCE, read_tradebook_delta
-    from market import NS_PER_SECOND, JsonObject, MarketData
-    from stocks import LISTED_KINDS, _selection
+    if __package__:
+        from .bist_tradebook import BIST_SOURCE, read_tradebook_delta
+        from .market import NS_PER_SECOND, ApiError, JsonObject, MarketData
+        from .stocks import LISTED_KINDS, _selection
+    else:
+        from bist_tradebook import BIST_SOURCE, read_tradebook_delta
+        from market import NS_PER_SECOND, ApiError, JsonObject, MarketData
+        from stocks import LISTED_KINDS, _selection
 
 
 _REQUIRED_FIELDS = {
@@ -114,7 +124,14 @@ async def stock_volume_delta(
 
     if state_dir is not None and interval == "1d" and canonical.endswith("@XIST"):
         # Imports commit independently of the native archive cache.
-        imported = await asyncio.to_thread(read_tradebook_delta, state_dir, canonical, start, end)
+        try:
+            imported = await asyncio.to_thread(
+                read_tradebook_delta, state_dir, canonical, start, end
+            )
+        except (sqlite3.Error, OSError) as exc:
+            raise ApiError(
+                503, "tradebook_unavailable", "BIST işlem defteri veritabanı okunamadı."
+            ) from exc
         if imported:
             return {**response, "source": BIST_SOURCE, "bars": imported, "reason": None}
 
@@ -122,9 +139,14 @@ async def stock_volume_delta(
         source: str | None = None
         bars: list[JsonObject] = []
         if listing is not None and (known is None or known.info.kind in LISTED_KINDS):
-            source, bars = await asyncio.to_thread(
-                _archive_delta, market.data_dir, canonical, interval, start, end
-            )
+            try:
+                source, bars = await asyncio.to_thread(
+                    _archive_delta, market.data_dir, canonical, interval, start, end
+                )
+            except (duckdb.Error, OSError) as exc:
+                raise ApiError(
+                    503, "archive_unavailable", "Arşiv deltası şu anda okunamıyor."
+                ) from exc
         return {
             **response,
             "source": source,

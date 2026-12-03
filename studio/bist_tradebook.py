@@ -7,11 +7,12 @@ import contextlib
 import re
 import sqlite3
 import tempfile
+import zlib
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, time
 from decimal import Context, Decimal
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import IO
 from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
@@ -98,7 +99,7 @@ def _symbol(symbol: str) -> str:
 
 
 @contextlib.contextmanager
-def _stream(path: Path, filename: str, month: str) -> Iterator[BinaryIO]:
+def _stream(path: Path, filename: str, month: str) -> Iterator[IO[bytes]]:
     if path.stat().st_size > _MAX_FILE_BYTES:
         raise TradebookError("İşlem defteri boyut sınırını aşıyor.")
     if filename.lower().endswith(".csv"):
@@ -108,9 +109,11 @@ def _stream(path: Path, filename: str, month: str) -> Iterator[BinaryIO]:
     try:
         with ZipFile(path) as archive:
             matches = [
-                member for member in archive.infolist()
+                member
+                for member in archive.infolist()
                 if (pattern := _FILE.fullmatch(PurePosixPath(member.filename).name))
-                and pattern[1] == month and pattern[2].lower() == "csv"
+                and pattern[1] == month
+                and pattern[2].lower() == "csv"
             ]
             if len(matches) != 1:
                 raise TradebookError("ZIP içinde aynı aya ait tek bir BIST işlem defteri olmalı.")
@@ -119,14 +122,12 @@ def _stream(path: Path, filename: str, month: str) -> Iterator[BinaryIO]:
                 raise TradebookError("ZIP içindeki CSV çok büyük veya şifreli.")
             with archive.open(member) as raw:
                 yield raw
-    except (BadZipFile, RuntimeError, NotImplementedError) as exc:
+    except (BadZipFile, RuntimeError, NotImplementedError, zlib.error, EOFError) as exc:
         raise TradebookError("BIST işlem defteri ZIP dosyası okunamadı.") from exc
 
 
 def _leg(row: list[bytes], day: str) -> _Leg | None:
-    deal, side, qty, price, clock, role, leg_id = (
-        row[i].strip() for i in (2, 4, 5, 6, 9, 14, 15)
-    )
+    deal, side, qty, price, clock, role, leg_id = (row[i].strip() for i in (2, 4, 5, 6, 9, 14, 15))
     if (
         not 0 < len(deal) <= 20
         or side not in {b"A", b"S"}
@@ -148,7 +149,7 @@ def _leg(row: list[bytes], day: str) -> _Leg | None:
 
 
 def _load_legs(
-    raw: BinaryIO, stage: sqlite3.Connection, month: str, ticker: bytes
+    raw: IO[bytes], stage: sqlite3.Connection, month: str, ticker: bytes
 ) -> tuple[set[str], set[str]]:
     earliest = date(int(month[:4]), int(month[4:]), 1)
     today = datetime.now(_ISTANBUL).date()
@@ -210,7 +211,9 @@ def _chart_day(day: str) -> int:
     return int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp())
 
 
-def import_tradebook(state_dir: Path, file_path: Path, filename: str, symbol: str) -> dict:
+def import_tradebook(
+    state_dir: Path, file_path: Path, filename: str, symbol: str
+) -> dict[str, object]:
     """Persist daily net aggressor lots from complete pairs, atomically by symbol and day."""
     canonical = _symbol(symbol)
     match = _FILE.fullmatch(filename)
@@ -224,16 +227,27 @@ def import_tradebook(state_dir: Path, file_path: Path, filename: str, symbol: st
             stage.execute(_CREATE_LEGS)
             with _stream(file_path, filename, month) as raw:
                 observed_days, uncertain_days = _load_legs(raw, stage, month, ticker)
-            daily = stage.execute(_DAILY).fetchall()
+            try:
+                daily = stage.execute(_DAILY).fetchall()
+            except sqlite3.OperationalError as exc:
+                raise TradebookError(
+                    "BIST işlem defteri miktar toplamları desteklenen sınırı aşıyor."
+                ) from exc
     imported = [
         (day, buy, sell, trades)
         for day, buy, sell, trades, incomplete in daily
-        if day not in uncertain_days and not incomplete
-        and trades > 0 and buy + sell <= _JS_MAX_SAFE_INT
+        if day not in uncertain_days
+        and not incomplete
+        and trades > 0
+        and buy + sell <= _JS_MAX_SAFE_INT
     ]
     skipped = observed_days - {day for day, *_ in imported}
     if imported:
-        with contextlib.closing(sqlite3.connect(state_dir / _DATABASE)) as database, database:
+        with (
+            contextlib.closing(sqlite3.connect(state_dir / _DATABASE, timeout=2)) as database,
+            database,
+        ):
+            database.execute("PRAGMA journal_mode = WAL")
             database.execute(_CREATE_VOLUME)
             database.executemany(
                 """
@@ -256,7 +270,9 @@ def import_tradebook(state_dir: Path, file_path: Path, filename: str, symbol: st
     }
 
 
-def read_tradebook_delta(state_dir: Path, symbol: str, start: int, end: int) -> list[dict]:
+def read_tradebook_delta(
+    state_dir: Path, symbol: str, start: int, end: int
+) -> list[dict[str, object]]:
     database_path = state_dir / _DATABASE
     if not database_path.is_file():
         return []
@@ -273,7 +289,13 @@ def read_tradebook_delta(state_dir: Path, symbol: str, start: int, end: int) -> 
             (canonical, start, end),
         ).fetchall()
     return [
-        {"time": stamp, "delta": buy - sell, "volume": buy + sell,
-         "buyVolume": buy, "sellVolume": sell, "trades": trades}
+        {
+            "time": stamp,
+            "delta": buy - sell,
+            "volume": buy + sell,
+            "buyVolume": buy,
+            "sellVolume": sell,
+            "trades": trades,
+        }
         for stamp, buy, sell, trades in rows
     ]

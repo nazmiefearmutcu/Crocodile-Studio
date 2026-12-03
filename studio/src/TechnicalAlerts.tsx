@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Activity, Bell, Check, CirclePause, CirclePlay, Plus, Trash2, X } from 'lucide-react';
 import {
   alertFields, alertOperators, intervals, intervalLabel, price, shortSymbol, stockIntervals, timestamp, useRequest, writeRequest,
@@ -39,6 +39,9 @@ export function TechnicalAlerts({ state, error, overview, selection, refresh, qu
   const [conditions, setConditions] = useState<ConditionDraft[]>([fresh()]);
   const [feedback, setFeedback] = useState<{ text: string; failed: boolean }>();
   const [sending, setSending] = useState(false);
+  const [eventsLimit, setEventsLimit] = useState(50);
+  const mutationAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => mutationAbort.current?.abort(), []);
   const archive = useRequest<{ symbols: SymbolInfo[] }>(mode !== 'live' ? `/api/symbols?mode=${mode}` : null);
   const options = mode === 'live' ? overview?.rows ?? [] : archive.data?.symbols ?? [];
   const enabled = state?.rules.filter(rule => rule.enabled).length ?? 0;
@@ -50,19 +53,27 @@ export function TechnicalAlerts({ state, error, overview, selection, refresh, qu
     setConditions(items => items.map((item, offset) => index === offset ? { ...item, ...next } : item));
   }
 
-  async function mutate(action: () => Promise<unknown>, message: string) {
+  async function mutate(action: (signal: AbortSignal) => Promise<unknown>, message: string) {
+    mutationAbort.current?.abort();
+    const controller = new AbortController();
+    mutationAbort.current = controller;
     setSending(true);
     setFeedback(undefined);
     try {
-      await action();
+      await action(controller.signal);
+      if (controller.signal.aborted) return false;
       refresh();
       setFeedback({ text: message, failed: false });
       return true;
     } catch (failure) {
+      if (controller.signal.aborted) return false;
       setFeedback({ text: failure instanceof Error ? failure.message : 'İşlem tamamlanamadı.', failed: true });
       return false;
     } finally {
-      setSending(false);
+      if (mutationAbort.current === controller) {
+        mutationAbort.current = null;
+        setSending(false);
+      }
     }
   }
 
@@ -73,7 +84,7 @@ export function TechnicalAlerts({ state, error, overview, selection, refresh, qu
       field: condition.field, operator: condition.operator,
       target: condition.kind === 'study' ? condition.target : Number(condition.target),
     })) };
-    if (await mutate(() => writeRequest('/api/alerts', 'POST', body), 'Alarm kaydedildi.')) setName('');
+    if (await mutate(signal => writeRequest('/api/alerts', 'POST', body, signal), 'Alarm kaydedildi.')) setName('');
   }
 
   return <section className="analysis-page alert-workbench">
@@ -135,9 +146,10 @@ export function TechnicalAlerts({ state, error, overview, selection, refresh, qu
             <div className="rule-header"><div><h3>{rule.name}</h3><p>{shortSymbol(rule.symbol)} · {intervalLabel[rule.interval]}</p></div>
             <span className={rule.enabled ? 'positive' : 'muted'}>{rule.enabled ? 'Etkin' : 'Duraklatıldı'}</span>
             <button className="tool" disabled={sending} aria-label={`${rule.name} ${rule.enabled ? 'duraklat' : 'etkinleştir'}`} onClick={() => void mutate(
-              () => writeRequest(`/api/alerts/${rule.id}`, 'PATCH', { enabled: !rule.enabled }), rule.enabled ? 'Alarm duraklatıldı.' : 'Alarm etkinleştirildi.',
+              signal => writeRequest(`/api/alerts/${encodeURIComponent(rule.id)}`, 'PATCH', { enabled: !rule.enabled }, signal),
+              rule.enabled ? 'Alarm duraklatıldı.' : 'Alarm etkinleştirildi.',
             )}>{rule.enabled ? <CirclePause size={18} /> : <CirclePlay size={18} />}</button>
-            <button className="tool" disabled={sending} aria-label={`${rule.name} sil`} onClick={() => void mutate(() => writeRequest(`/api/alerts/${rule.id}`, 'DELETE'), 'Alarm silindi.')}><Trash2 size={16} /></button></div>
+            <button className="tool" disabled={sending} aria-label={`${rule.name} sil`} onClick={() => void mutate(signal => writeRequest(`/api/alerts/${encodeURIComponent(rule.id)}`, 'DELETE', undefined, signal), 'Alarm silindi.')}><Trash2 size={16} /></button></div>
             <ul>{rule.conditions.map((condition, index) => <li key={index}>{conditionText(condition)}</li>)}</ul>
             <p className="rule-meta">{rule.conditions.length > 1 ? rule.match === 'all' ? 'Tüm koşullar · ' : 'En az bir koşul · ' : ''}{rule.repeat ? 'Yinelenen alarm' : 'Tek seferlik alarm'} · Son kontrol {timestamp(rule.checkedAt, true)}</p>
             {rule.error && <p className="negative">{rule.error}</p>}
@@ -145,11 +157,14 @@ export function TechnicalAlerts({ state, error, overview, selection, refresh, qu
         </div>
         <div className="alert-events">
           <h2>Tetiklenme geçmişi</h2>
-          {state?.events.length ? state.events.map(event => <details className="alert-event" key={event.id}>
-            <summary><Check size={15} className="positive" /><strong>{event.name}</strong><span>{shortSymbol(event.symbol)}</span><time>{timestamp(event.observedAt)}</time></summary>
-            <p>Mum {timestamp(event.barTime)} · Kapanış fiyatı {price(event.close)}</p>
-            {event.conditions.map((condition, index) => <p key={index}>{alertFields[condition.field]} {price(condition.value)} · {alertOperators[condition.operator]} {price(condition.target)} · {condition.matched === null ? 'veri yok' : condition.matched ? 'sağlandı' : 'sağlanmadı'}</p>)}
-          </details>) : <p className="muted">Henüz tetiklenen alarm yok.</p>}
+          {state?.events.length ? <>
+            {state.events.slice(0, eventsLimit).map(event => <details className="alert-event" key={event.id}>
+              <summary><Check size={15} className="positive" /><strong>{event.name}</strong><span>{shortSymbol(event.symbol)}</span><time>{timestamp(event.observedAt)}</time></summary>
+              <p>Mum {timestamp(event.barTime)} · Kapanış fiyatı {price(event.close)}</p>
+              {event.conditions.map((condition, index) => <p key={index}>{alertFields[condition.field]} {price(condition.value)} · {alertOperators[condition.operator]} {price(condition.target)} · {condition.matched === null ? 'veri yok' : condition.matched ? 'sağlandı' : 'sağlanmadı'}</p>)}
+            </details>)}
+            {state.events.length > eventsLimit && <button type="button" className="quiet-button more" onClick={() => setEventsLimit(value => value + 50)}>Daha fazla göster</button>}
+          </> : <p className="muted">Henüz tetiklenen alarm yok.</p>}
         </div>
       </div>
     </div>

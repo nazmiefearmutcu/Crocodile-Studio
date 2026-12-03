@@ -1,7 +1,11 @@
 """Verify that the stock delta uses only complete native directional volume."""
 
+from __future__ import annotations
+
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import polars as pl
 from studio.market import NS_PER_SECOND, ResponseCache
@@ -17,8 +21,8 @@ MONDAY = int(datetime(2026, 11, 23, tzinfo=UTC).timestamp())
 DAY = 86_400
 
 
-def _bar(time: int, **overrides) -> OHLCV:
-    values = {
+def _bar(time: int, **overrides: Any) -> OHLCV:
+    values: dict[str, Any] = {
         "source": "bist_archive",
         "symbol": SYMBOL,
         "symbol_raw": "THYAO",
@@ -37,16 +41,18 @@ def _bar(time: int, **overrides) -> OHLCV:
     return OHLCV(**(values | overrides))
 
 
-async def _archive(data_dir, *bars: OHLCV):
+async def _archive(data_dir: Path, *bars: OHLCV) -> Any:
     sink = ParquetSink(data_dir)
     for bar in bars:
         await sink.put(bar)
     await sink.flush()
-    return SimpleNamespace(data_dir=data_dir, cache=ResponseCache())
+    return cast(Any, SimpleNamespace(data_dir=data_dir, cache=ResponseCache()))
 
 
-async def test_missing_thyao_archive_returns_no_coverage_without_a_price_provider(tmp_path):
-    market = SimpleNamespace(data_dir=tmp_path / "absent", cache=ResponseCache())
+async def test_missing_thyao_archive_returns_no_coverage_without_a_price_provider(
+    tmp_path: Path,
+) -> None:
+    market = cast(Any, SimpleNamespace(data_dir=tmp_path / "absent", cache=ResponseCache()))
     response = await stock_volume_delta(market, SYMBOL, "1d", MONDAY, MONDAY + DAY)
     assert response == {
         "symbol": SYMBOL,
@@ -58,7 +64,9 @@ async def test_missing_thyao_archive_returns_no_coverage_without_a_price_provide
     }
 
 
-async def test_stock_delta_keeps_exact_listing_interval_time_window_and_one_source(tmp_path):
+async def test_stock_delta_keeps_exact_listing_interval_time_window_and_one_source(
+    tmp_path: Path,
+) -> None:
     market = await _archive(
         tmp_path,
         _bar(MONDAY - DAY),
@@ -87,8 +95,8 @@ async def test_stock_delta_keeps_exact_listing_interval_time_window_and_one_sour
     ]
 
 
-async def test_unclassified_invalid_and_non_native_rows_are_withheld(tmp_path):
-    bad_rows = (
+async def test_unclassified_invalid_and_non_native_rows_are_withheld(tmp_path: Path) -> None:
+    bad_rows: tuple[dict[str, Any], ...] = (
         {"buy_volume": None},
         {"buy_volume": 10},
         {"buy_volume": 50},
@@ -106,7 +114,9 @@ async def test_unclassified_invalid_and_non_native_rows_are_withheld(tmp_path):
     assert response["reason"] == "no_coverage"
 
 
-async def test_latest_unclassified_revision_does_not_resurrect_stale_volume(tmp_path):
+async def test_latest_unclassified_revision_does_not_resurrect_stale_volume(
+    tmp_path: Path,
+) -> None:
     market = await _archive(
         tmp_path,
         _bar(MONDAY),
@@ -118,7 +128,9 @@ async def test_latest_unclassified_revision_does_not_resurrect_stale_volume(tmp_
     assert [bar["time"] for bar in response["bars"]] == [MONDAY + DAY]
 
 
-async def test_conflicting_revisions_at_the_same_observation_time_are_withheld(tmp_path):
+async def test_conflicting_revisions_at_the_same_observation_time_are_withheld(
+    tmp_path: Path,
+) -> None:
     market = await _archive(
         tmp_path,
         _bar(MONDAY),
@@ -131,7 +143,9 @@ async def test_conflicting_revisions_at_the_same_observation_time_are_withheld(t
     assert [bar["time"] for bar in response["bars"]] == [MONDAY + DAY]
 
 
-async def test_legacy_side_fields_without_native_provenance_are_withheld(tmp_path):
+async def test_legacy_side_fields_without_native_provenance_are_withheld(
+    tmp_path: Path,
+) -> None:
     partition = tmp_path / "source=legacy_archive" / "channel=ohlcv" / "date=2026-11-23"
     partition.mkdir(parents=True)
     pl.DataFrame(

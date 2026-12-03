@@ -13,9 +13,10 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
+import duckdb
 
 from crocodile import Catalog
 from crocodile.core.analytics.indicators import (
@@ -32,10 +33,13 @@ from crocodile.crypto.exchanges.binance.book import parse_rest_depth_snapshot
 from crocodile.equity.universal.live.feed import LiveFeed
 from crocodile.equity.universal.yahoo_chart import YahooChartClient
 
-if __package__:
+if TYPE_CHECKING:
     from .identity import binance_spot_feed
 else:
-    from identity import binance_spot_feed
+    if __package__:
+        from .identity import binance_spot_feed
+    else:
+        from identity import binance_spot_feed
 
 log = logging.getLogger(__name__)
 
@@ -116,7 +120,7 @@ def _spot_pair(symbol: str) -> str:
 
 
 def _finite(value: object) -> float | None:
-    if value is None:
+    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
         return None
     try:
         number = float(value)
@@ -151,10 +155,12 @@ class ResponseCache:
     """Short-lived LRU entries and one pending operation per cache key."""
 
     def __init__(self) -> None:
-        self._values: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
-        self._pending: dict[tuple, asyncio.Task[Any]] = {}
+        self._values: OrderedDict[tuple[object, ...], tuple[float, object]] = OrderedDict()
+        self._pending: dict[tuple[object, ...], asyncio.Task[Any]] = {}
 
-    async def get[T](self, key: tuple, ttl: float, load: Callable[[], Awaitable[T]]) -> T:
+    async def get[T](
+        self, key: tuple[object, ...], ttl: float, load: Callable[[], Awaitable[T]]
+    ) -> T:
         if cached := self._values.get(key):
             expiry, value = cached
             if expiry > monotonic():
@@ -169,9 +175,11 @@ class ResponseCache:
             task = asyncio.create_task(self._load(key, ttl, load))
             self._pending[key] = task
             task.add_done_callback(self._consume_exception)
-        return await asyncio.shield(task)
+        return cast(T, await asyncio.shield(task))
 
-    async def _load[T](self, key: tuple, ttl: float, load: Callable[[], Awaitable[T]]) -> T:
+    async def _load[T](
+        self, key: tuple[object, ...], ttl: float, load: Callable[[], Awaitable[T]]
+    ) -> T:
         try:
             result = await load()
             self._values[key] = monotonic() + ttl, result
@@ -180,27 +188,31 @@ class ResponseCache:
                 self._values.popitem(last=False)
             return result
         finally:
-            del self._pending[key]
+            self._pending.pop(key, None)
 
     @staticmethod
     def _consume_exception(task: asyncio.Task[Any]) -> None:
         if not task.cancelled():
-            task.exception()
+            exc = task.exception()
+            if exc is not None and not isinstance(exc, ApiError):
+                log.warning("Cached Studio request failed unexpectedly", exc_info=exc)
 
     async def close(self) -> None:
-        tasks = list(self._pending.values())
-        for task in tasks:
+        pending = list(self._pending.items())
+        for key, task in pending:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            self._pending.pop(key, None)
+        await asyncio.gather(*(task for _, task in pending), return_exceptions=True)
 
 
 def _retry_delay(value: str | None) -> int:
     if value:
-        if value.isdecimal():
-            return max(1, int(value))
+        cleaned = value.strip()
+        if cleaned.isascii() and cleaned.isdecimal():
+            return min(300, max(1, int(cleaned)))
         try:
-            date = parsedate_to_datetime(value)
-            return max(1, math.ceil((date - datetime.now(UTC)).total_seconds()))
+            date = parsedate_to_datetime(cleaned)
+            return min(300, max(1, math.ceil((date - datetime.now(UTC)).total_seconds())))
         except (TypeError, ValueError, OverflowError):
             pass
     return 30
@@ -220,6 +232,7 @@ class MarketData:
         self.live_feed = LiveFeed()
         self._spot_cooldown = 0.0
         self._catalog_cooldown = 0.0
+        self._last_server_ms: int | None = None
 
     async def close(self) -> None:
         await self.cache.close()
@@ -234,6 +247,12 @@ class MarketData:
             async with self.session.get(
                 f"{BINANCE}/{endpoint}", params=params, allow_redirects=False
             ) as response:
+                if raw_date := response.headers.get("Date"):
+                    try:
+                        parsed_date = parsedate_to_datetime(raw_date)
+                        self._last_server_ms = int(parsed_date.timestamp() * 1000)
+                    except (TypeError, ValueError, OverflowError):
+                        pass
                 if response.status in (418, 429):
                     delay = _retry_delay(response.headers.get("Retry-After"))
                     self._spot_cooldown = max(self._spot_cooldown, monotonic() + delay)
@@ -279,10 +298,13 @@ class MarketData:
 
     async def symbols(self, mode: str, query: str) -> JsonObject:
         if mode == "stock":
-            if __package__:
+            if TYPE_CHECKING:
                 from .stocks import stock_symbols
             else:
-                from stocks import stock_symbols
+                if __package__:
+                    from .stocks import stock_symbols
+                else:
+                    from stocks import stock_symbols
             return await stock_symbols(self, query)
         if mode == "lake":
             return {
@@ -295,10 +317,11 @@ class MarketData:
         if not query:
             return {"symbols": [symbol.wire() for symbol in WATCHLIST]}
 
-        catalog = WATCHLIST
+        catalog: tuple[Symbol, ...] = WATCHLIST
         if monotonic() >= self._catalog_cooldown:
             try:
-                catalog = tuple((await asyncio.wait_for(self._spot_catalog(), timeout=3.0)).values())
+                loaded = await asyncio.wait_for(self._spot_catalog(), timeout=3.0)
+                catalog = tuple(loaded.values())
             except (ApiError, TimeoutError):
                 self._catalog_cooldown = monotonic() + 20
         matches = [
@@ -324,16 +347,25 @@ class MarketData:
         )
 
     async def bars(
-        self, symbol: str, interval: str, limit: int, mode: str, before: int | None,
-        *, reconcile: bool = False,
+        self,
+        symbol: str,
+        interval: str,
+        limit: int,
+        mode: str,
+        before: int | None,
+        *,
+        reconcile: bool = False,
     ) -> JsonObject:
         if mode == "stock":
-            if __package__:
+            if TYPE_CHECKING:
                 from .stocks import stock_bars
             else:
-                from stocks import stock_bars
+                if __package__:
+                    from .stocks import stock_bars
+                else:
+                    from stocks import stock_bars
             return await stock_bars(self, symbol, interval, limit, before)
-        key = ("bars", mode, symbol, interval, limit, before)
+        key: tuple[object, ...] = ("bars", mode, symbol, interval, limit, before)
         if mode == "lake":
             return await self.cache.get(
                 key,
@@ -357,11 +389,21 @@ class MarketData:
         rows: dict[int, JsonObject] = {}
         observed_at = None
         if before is None or before > 0:
-            params = {"symbol": raw, "interval": interval, "limit": min(PAGE_SIZE, limit + WARMUP)}
+            params: dict[str, str | int] = {
+                "symbol": raw,
+                "interval": interval,
+                "limit": min(PAGE_SIZE, limit + WARMUP),
+            }
             if before is not None:
                 params["endTime"] = before * 1000 - 1
             requested_ms = now_ns() // 1_000_000
+            self._last_server_ms = None
             data = await self._get("klines", params)
+            clock_ms = (
+                min(requested_ms, self._last_server_ms)
+                if self._last_server_ms is not None
+                else requested_ms
+            )
             observed_ns = now_ns()
             observed_at = observed_ns // NS_PER_SECOND
             try:
@@ -383,12 +425,27 @@ class MarketData:
                 }
                 if before is not None and timestamp >= before:
                     continue
-                if not all(map(math.isfinite, prices.values())) or not math.isfinite(record.volume):
+                if (
+                    not all(math.isfinite(value) and value > 0 for value in prices.values())
+                    or not prices["low"]
+                    <= min(prices["open"], prices["close"])
+                    <= max(prices["open"], prices["close"])
+                    <= prices["high"]
+                    or not math.isfinite(record.volume)
+                    or record.volume < 0
+                    or (
+                        record.buy_volume is not None
+                        and not (
+                            math.isfinite(record.buy_volume)
+                            and 0 <= record.buy_volume <= record.volume
+                        )
+                    )
+                ):
                     continue
                 rows[timestamp] = {
                     "time": timestamp,
                     "sourceTimeNs": str(record.source_ts),
-                    "closed": requested_ms > end_ms,
+                    "closed": clock_ms > end_ms,
                     **prices,
                     "volume": record.volume,
                     "buyVolume": _finite(record.buy_volume),
@@ -487,7 +544,7 @@ class MarketData:
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise _bad_response("aggTrades") from exc
 
-        trades = []
+        trades: list[JsonObject] = []
         for record in records:
             if (
                 record.source_ts is None
@@ -507,7 +564,7 @@ class MarketData:
                     "side": record.side.value,
                 }
             )
-        trades.sort(key=lambda trade: trade["time"])
+        trades.sort(key=lambda trade: float(trade["time"]))
         return {
             "symbol": f"binance:{raw}",
             "source": "binance",
@@ -593,14 +650,17 @@ def _lake_relation(catalog: Catalog) -> str:
 
 def _usable_rows(relation: str) -> str:
     # Catalog rows store prices in their original units. Normalize only when
-    # the adapter recorded a price_scale and filter non-finite measurements.
+    # the adapter recorded a price_scale and filter non-finite measurements AFTER scaling.
     return f"""
-        SELECT * EXCLUDE (open, high, low, close),
-               open / pow(10, price_scale) AS open, high / pow(10, price_scale) AS high,
-               low / pow(10, price_scale) AS low, close / pow(10, price_scale) AS close
-        FROM ({relation}) AS lake_rows
-        WHERE bar_ns IS NOT NULL AND price_scale BETWEEN -18 AND 18
-          AND isfinite(open) AND isfinite(high) AND isfinite(low) AND isfinite(close)
+        SELECT *
+        FROM (
+            SELECT * EXCLUDE (open, high, low, close),
+                   open / pow(10, price_scale) AS open, high / pow(10, price_scale) AS high,
+                   low / pow(10, price_scale) AS low, close / pow(10, price_scale) AS close
+            FROM ({relation}) AS lake_rows
+            WHERE bar_ns IS NOT NULL AND price_scale BETWEEN -18 AND 18
+        ) AS scaled_rows
+        WHERE isfinite(open) AND isfinite(high) AND isfinite(low) AND isfinite(close)
           AND isfinite(volume)
     """
 
@@ -621,35 +681,44 @@ def _lake_symbol(
 def has_lake_bars(data_dir: Path) -> bool:
     if not data_dir.is_dir():
         return False
-    with Catalog(data_dir) as catalog:
-        return bool(_lake_relation(catalog))
+    try:
+        with Catalog(data_dir) as catalog:
+            catalog.connection.execute("SET threads = 2")
+            return bool(_lake_relation(catalog))
+    except (duckdb.Error, OSError):
+        log.warning("Failed to probe Studio archive directory %s", data_dir, exc_info=True)
+        return False
 
 
 def lake_symbols(data_dir: Path, query: str) -> list[JsonObject]:
     if not data_dir.is_dir():
         return []
-    with Catalog(data_dir) as catalog:
-        relation = _lake_relation(catalog)
-        if not relation:
-            return []
-        sql = f"""
-            SELECT symbol, source, symbol_raw, asset_class, currency
-            FROM ({_usable_rows(relation)}) AS bars
-            WHERE interval IN ({", ".join("?" for _ in INTERVALS)})
-              AND (contains(lower(symbol), ?) OR contains(lower(symbol_raw), ?)
-                   OR contains(lower(source), ?))
-            QUALIFY row_number() OVER (
-                PARTITION BY symbol
-                ORDER BY source, bar_ns DESC, local_ts DESC NULLS LAST,
-                         symbol_raw, asset_class, currency
-            ) = 1
-            ORDER BY lower(symbol) = ? DESC, starts_with(lower(symbol), ?) DESC,
-                     asset_class = 'equity' DESC, symbol
-            LIMIT ?
-        """
-        params = [*sorted(INTERVALS), query, query, query, query, query, SYMBOL_LIMIT]
-        rows = catalog.connection.execute(sql, params).fetchall()
-    return [_lake_symbol(*row).wire() for row in rows]
+    try:
+        with Catalog(data_dir) as catalog:
+            catalog.connection.execute("SET threads = 2")
+            relation = _lake_relation(catalog)
+            if not relation:
+                return []
+            sql = f"""
+                SELECT symbol, source, symbol_raw, asset_class, currency
+                FROM ({_usable_rows(relation)}) AS bars
+                WHERE interval IN ({", ".join("?" for _ in INTERVALS)})
+                  AND (contains(lower(symbol), ?) OR contains(lower(symbol_raw), ?)
+                       OR contains(lower(source), ?))
+                QUALIFY row_number() OVER (
+                    PARTITION BY symbol
+                    ORDER BY source, bar_ns DESC, local_ts DESC NULLS LAST,
+                             symbol_raw, asset_class, currency
+                ) = 1
+                ORDER BY lower(symbol) = ? DESC, starts_with(lower(symbol), ?) DESC,
+                         asset_class = 'equity' DESC, symbol
+                LIMIT ?
+            """
+            params = [*sorted(INTERVALS), query, query, query, query, query, SYMBOL_LIMIT]
+            rows = catalog.connection.execute(sql, params).fetchall()
+        return [_lake_symbol(*row).wire() for row in rows]
+    except (duckdb.Error, OSError) as exc:
+        raise ApiError(503, "archive_unavailable", "Arşiv sembolleri şu anda okunamıyor.") from exc
 
 
 def lake_bars(
@@ -663,18 +732,22 @@ def lake_bars(
 ) -> JsonObject:
     rows = []
     if data_dir.is_dir():
-        with Catalog(data_dir) as catalog:
-            relation = _lake_relation(catalog)
-            if relation:
-                rows = _lake_page(
-                    catalog,
-                    relation,
-                    symbol,
-                    interval,
-                    limit + WARMUP,
-                    before,
-                    source_eligible=source_eligible,
-                )
+        try:
+            with Catalog(data_dir) as catalog:
+                catalog.connection.execute("SET threads = 2")
+                relation = _lake_relation(catalog)
+                if relation:
+                    rows = _lake_page(
+                        catalog,
+                        relation,
+                        symbol,
+                        interval,
+                        limit + WARMUP,
+                        before,
+                        source_eligible=source_eligible,
+                    )
+        except (duckdb.Error, OSError) as exc:
+            raise ApiError(503, "archive_unavailable", "Arşiv mumları şu anda okunamıyor.") from exc
     if not rows:
         return _bars_response(
             _lake_symbol(symbol, None, None, None, None), None, "lake", interval, None, []
@@ -792,7 +865,7 @@ def _lake_page(
         ORDER BY page.time DESC NULLS LAST
     """
     )
-    params = [symbol, interval]
+    params: list[object] = [symbol, interval]
     if chosen is not None:
         params.extend((chosen, before))
     if before is not None:

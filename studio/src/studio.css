@@ -1,10 +1,11 @@
-@layer base, terminal, chart, pages, responsive, compact;
+@layer base, terminal, chart, pages, compact, responsive;
 
 @layer base {
   :root {
     font: 14px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
     color-scheme: dark;
-    color: #ecf3fb;
+    --ink: #ecf3fb;
+    color: var(--ink);
     background: #0b1421;
     --base: #0b1421;
     --surface: #101c2d;
@@ -66,6 +67,7 @@
 
 @layer terminal {
   .masthead {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 26px;
@@ -126,7 +128,7 @@
   .main { min-width: 0; padding: 18px 24px 0; }
   .workspace-heading { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
   .workspace-heading > div:first-child { display: flex; align-items: baseline; gap: 13px; }
-  .workspace-heading h2 { font-size: 16px; font-weight: 650; }
+  .workspace-heading :is(h1, h2) { font-size: 16px; font-weight: 650; }
   .workspace-heading span { color: var(--soft); font-size: 12px; }
   .workspace-actions { display: flex; gap: 8px; align-items: center; }
   .workspace-actions .toolbar-select, .workspace-actions .quiet-button { border: 1px solid var(--stroke); }
@@ -134,12 +136,12 @@
   .toolbar-select { display: inline-flex; align-items: center; gap: 5px; padding-inline: 8px; border-radius: 6px; color: var(--soft); }
   .toolbar-select:hover { background: #1d3048; }
   .layout-select select { padding-right: 3px; }
-  .preset-menu, .study-menu { position: relative; }
+  .preset-menu { position: relative; }
   summary { list-style: none; }
   summary::-webkit-details-marker { display: none; }
-  .preset-options, .study-options {
+  .preset-options {
     position: absolute; z-index: 5; top: calc(100% + 8px); right: 0; border: 1px solid #364d69; background: #152539;
-    border-radius: 8px; box-shadow: 0 10px 26px #030a14b0; padding: 8px; 
+    border-radius: 8px; box-shadow: 0 10px 26px #030a14b0; padding: 8px;
   }
   .preset-options { width: 235px; }
   .preset-options form { display: flex; gap: 6px; }
@@ -185,7 +187,7 @@
   }
   .instrument-name { display: flex; align-items: center; gap: 12px; min-width: 0; flex-shrink: 0; }
   .instrument-mark { width: 39px; height: 39px; display: grid; place-items: center; color: var(--mint); background: #1c424d; border: 1px solid #2a5363; border-radius: 8px; }
-  .instrument-name h1 { font-size: clamp(18px, 2vw, 27px); letter-spacing: -.045em; line-height: 1.12; text-overflow: ellipsis; overflow: hidden; }
+  .instrument-name :is(h1, h2) { font-size: clamp(18px, 2vw, 27px); letter-spacing: -.045em; line-height: 1.12; text-overflow: ellipsis; overflow: hidden; }
   .instrument-name p { margin-top: 4px; color: var(--soft); font-size: 12px; }
   .instrument-name p span { padding: 0 2px; }
   .head-actions { display: flex; align-items: center; gap: 1px; }
@@ -230,30 +232,10 @@
   .intervals button { white-space: nowrap; padding: 5px 7px; font-size: 12px; color: #b8c9de; }
   .intervals button.selected, .intervals button:hover:not(:disabled) { background: #1e403f; color: var(--mint); }
   .toolbar-spacer, .tools-spacer { flex: 1; }
-  .study-menu { position: static; }
-  .study-menu > summary { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; white-space: nowrap; padding: 5px 7px; border-radius: 6px; color: #c7d5e9; }
-  .study-menu[open] > summary, .study-menu > summary:hover { background: #263b54; }
   .study-count {
     display: inline-grid; place-items: center; min-width: 17px; height: 17px; padding: 0 4px;
     border-radius: 9px; background: #1e403f; color: var(--mint); font-size: 10px; font-weight: 650;
   }
-  .study-options {
-    right: 5px; width: min(390px, calc(100% - 10px)); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px; max-height: min(460px, 72dvh); overflow: auto; overscroll-behavior: contain; z-index: 9;
-  }
-  .study-options-head {
-    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 6px;
-    padding: 0 2px 4px; border-bottom: 1px solid #2f4861;
-  }
-  .study-options-head > span { font-size: 11px; color: var(--soft); }
-  .study-options-head > div { display: flex; gap: 4px; }
-  .study-options-head .quiet-button { min-height: 24px; padding: 2px 7px; font-size: 11px; border: 1px solid var(--stroke); }
-  .study-group { min-width: 0; border-top: 1px solid #2f4861; padding-top: 3px; }
-  .study-group > strong { display: block; padding: 4px 7px; color: #9bd2c7; font-size: 11px; }
-  .study-options label { display: flex; align-items: center; gap: 7px; padding: 5px 7px; cursor: pointer; font-size: 13px; }
-  .study-options label:hover { background: #263b54; }
-  .study-options label:has(:disabled) { color: #a6b8cd; opacity: .65; cursor: default; }
-  .study-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; margin-left: auto; }
   .chart-body { display: flex; min-width: 0; height: clamp(380px, 50dvh, 690px); }
   :fullscreen .chart-body { height: max(400px, calc(100dvh - 260px)); }
   .drawing-tools { display: flex; flex-direction: column; flex-shrink: 0; gap: 2px; padding: 7px 4px; width: 44px; border-right: 1px solid var(--stroke); background: #121f32; }
@@ -454,7 +436,7 @@
   .tape { max-height: 380px; }
   .small-pane .instrument-head { padding: 9px 11px; gap: 4px; }
   .small-pane .instrument-name { gap: 5px; }
-  .small-pane .instrument-name h1 { font-size: 15px; }
+  .small-pane .instrument-name :is(h1, h2) { font-size: 15px; }
   .small-pane .instrument-mark { display: none; }
   .small-pane .instrument-value strong { font-size: 17px; }
   .small-pane .instrument-value span { font-size: 10px; }
@@ -480,7 +462,7 @@
   .terminal { min-height: calc(100dvh - 44px); }
   .chart-main { display: flex; flex-direction: column; min-height: 0; padding: 5px 8px 0; }
   .chart-main .workspace-heading { margin: 0 0 4px; min-height: 28px; flex: none; }
-  .chart-main .workspace-heading h2 { font-size: 13px; }
+  .chart-main .workspace-heading :is(h1, h2) { font-size: 13px; }
   .chart-main .workspace-heading > div:first-child > span { display: none; }
   .chart-main .workspace-actions :is(.quiet-button, select) { min-height: 26px; padding-block: 2px; font-size: 12px; }
   .chart-main .terminal-footer { padding: 3px 1px; font-size: 10px; flex: none; }
@@ -499,21 +481,21 @@
     border-radius: 5px 5px 0 0; border-bottom: 1px solid var(--stroke); background: #132237;
   }
   .instrument-name { flex-shrink: 1; }
-  .instrument-name h1, .small-pane .instrument-name h1 { font-size: 13px; line-height: 1.15; white-space: nowrap; letter-spacing: -.015em; }
+  .instrument-name :is(h1, h2), .small-pane .instrument-name :is(h1, h2) { font-size: 13px; line-height: 1.15; white-space: nowrap; letter-spacing: -.015em; }
   .instrument-value { display: flex; gap: 7px; align-items: baseline; }
   .instrument-value strong, .small-pane .instrument-value strong { font-size: 15px; letter-spacing: -.025em; }
   .instrument-value span, .small-pane .instrument-value span { margin: 0; font-size: 10px; }
-  .instrument-head :is(.tool, .study-menu > summary) { min-height: 26px; height: 26px; padding-block: 2px; }
+  .instrument-head :is(.tool, .study-trigger) { min-height: 26px; height: 26px; padding-block: 2px; }
   .instrument-head .tool { width: 26px; }
   .instrument-head .intervals button { padding: 4px 5px; font-size: 11px; }
   .instrument-head select { min-height: 26px; padding-block: 1px; font-size: 11px; }
   .instrument-head .toolbar-select { padding-inline: 3px; }
-  .instrument-head .study-menu > summary { gap: 4px; padding-inline: 4px; font-size: 11px; }
+  .instrument-head .study-trigger { gap: 4px; padding-inline: 5px; font-size: 11px; }
   .pane-interval-select { display: none; border-color: var(--stroke); }
   .small-pane .pane-interval-select { display: block; }
   .chart-menu { position: relative; }
   .chart-menu-content {
-    position: absolute; z-index: 10; inset-inline-end: -32px; top: calc(100% + 6px);
+    position: absolute; z-index: 10; inset-inline-end: 0; top: calc(100% + 6px);
     width: min(285px, calc(100cqw - 12px)); border: 1px solid #364d69; border-radius: 7px;
     background: #152539; padding: 6px; box-shadow: 0 8px 24px #030a1490; display: grid; gap: 2px;
   }
@@ -559,7 +541,7 @@
     .instrument-head .pane-interval-select { display: block; }
   }
   @container (max-width: 600px) {
-    .instrument-head .study-menu > summary span, .instrument-value > span { display: none; }
+    .instrument-head .study-trigger > span, .instrument-value > span { display: none; }
   }
   @container (max-width: 420px) {
     .trace-toggle span { display: none; }
@@ -649,7 +631,7 @@
   .alert-form-item input, .alert-form-item select, .alert-condition input, .alert-condition select, .alert-condition-title select {
     width: 100%; min-height: 34px; padding: 4px 7px; border: 1px solid #354b66; background: #0d1b2e; color: #e5effb;
   }
-  .alert-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 66px; gap: 6px; }
+  .alert-form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
   .alert-condition-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .alert-condition-title h3 { font-size: 14px; }
   .alert-condition-title select { width: auto; font-size: 12px; }
@@ -794,6 +776,13 @@
   .trade-link { padding: 2px 0; }
   .test-loading { display: flex; align-items: center; gap: 8px; padding: 9px 14px; color: var(--soft); font-size: 12px; }
   .test-loading .spinner { width: 16px; height: 16px; }
+  .notice-details { margin-top: 8px; border-top: 1px solid var(--stroke); padding-top: 10px; }
+  .notice-details summary { color: #c7d5e9; font-size: 12px; font-weight: 600; }
+  .notice-text {
+    margin: 8px 0 0; padding: 10px; border: 1px solid var(--stroke); border-radius: 6px;
+    background: #0d1726; color: var(--soft); font-size: 11px; line-height: 1.45;
+    max-height: 220px; overflow: auto; white-space: pre-wrap;
+  }
 }
 
 @layer responsive {
@@ -837,7 +826,7 @@
     .watch-row small { font-size: 9px; }
     .main { padding: 10px 8px 0; }
     .workspace-heading { margin-bottom: 8px; }
-    .workspace-heading h2 { font-size: 13px; }
+    .workspace-heading :is(h1, h2) { font-size: 13px; }
     .workspace-heading > div:first-child span { display: none; }
     .workspace-actions .quiet-button { padding-inline: 5px; }
     .workspace-actions { gap: 4px; }

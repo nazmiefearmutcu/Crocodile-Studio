@@ -5,6 +5,7 @@ import {
 } from 'lightweight-charts';
 import { Eye, EyeOff, Settings, X } from 'lucide-react';
 import { amount, price, type Bar } from './data';
+import { findByTime } from './binary-search';
 import { IndicatorFill, type IndicatorFillOptions, type IndicatorFillPoint } from './indicator-paint';
 import { INDICATOR_MAP } from './indicators/catalog';
 import type { ComputedStudy } from './indicators/compute';
@@ -116,8 +117,8 @@ function pointForBar(
   time: UTCTimestamp,
 ) {
   const value = values[i];
-  if (value === null || value === undefined || !Number.isFinite(value)) return { time };
   const style = instance.plots[plot.key];
+  if (value === null || value === undefined || !Number.isFinite(value) || !style) return { time };
   if (plot.kind === 'histogram') {
     if (plot.histogramPalette) {
       const prev = i > 0 ? values[i - 1] : null;
@@ -144,44 +145,65 @@ function pointForBar(
   return { time, value };
 }
 
+function fillPointAt(
+  spec: IndicatorSpec,
+  bar: Bar,
+  index: number,
+  computed: ComputedStudy,
+): IndicatorFillPoint | undefined {
+  const dotsPlot = spec.plots.find(p => p.kind === 'dots');
+  if (dotsPlot) {
+    const vals = computed.plots[dotsPlot.key] ?? [];
+    const dirs = computed.dirs?.[dotsPlot.key];
+    return { time: bar.time, upper: vals[index] ?? null, dir: dirs?.[index] ?? null };
+  }
+  const fillDef = spec.fill;
+  if (!fillDef) return undefined;
+  const upperKey = fillDef.upperPlot ?? fillDef.extremes?.plot;
+  const upperArr = upperKey ? computed.plots[upperKey] : undefined;
+  const lowerArr = fillDef.lowerPlot ? computed.plots[fillDef.lowerPlot] : undefined;
+  return {
+    time: bar.time,
+    upper: upperArr?.[index] ?? null,
+    lower: lowerArr?.[index] ?? null,
+  };
+}
+
 function fillPointsForStudy(
   spec: IndicatorSpec,
   bars: readonly Bar[],
   computed: ComputedStudy,
 ): IndicatorFillPoint[] {
   const dotsPlot = spec.plots.find(p => p.kind === 'dots');
-  if (dotsPlot) {
-    const vals = computed.plots[dotsPlot.key] ?? [];
-    const dirs = computed.dirs?.[dotsPlot.key];
-    return bars.map((bar, i) => ({
-      time: bar.time,
-      upper: vals[i] ?? null,
-      dir: dirs?.[i] ?? null,
-    }));
+  if (!dotsPlot && !spec.fill) return [];
+  const points: IndicatorFillPoint[] = [];
+  for (let i = 0; i < bars.length; i++) {
+    const pt = fillPointAt(spec, bars[i], i, computed);
+    if (pt) points.push(pt);
   }
   const fillDef = spec.fill;
-  if (!fillDef) return [];
-  const upperKey = fillDef.upperPlot ?? fillDef.extremes?.plot;
-  const upperArr = upperKey ? computed.plots[upperKey] : undefined;
-  const lowerArr = fillDef.lowerPlot ? computed.plots[fillDef.lowerPlot] : undefined;
-  return bars.map((bar, i) => ({
-    time: bar.time,
-    upper: upperArr?.[i] ?? null,
-    lower: lowerArr?.[i] ?? null,
-  }));
+  const upperKey = fillDef ? (fillDef.upperPlot ?? fillDef.extremes?.plot) : undefined;
+  if (!dotsPlot && fillDef && computed.future && upperKey) {
+    const fUpper = computed.future[upperKey];
+    const fLower = fillDef.lowerPlot ? computed.future[fillDef.lowerPlot] : undefined;
+    if (fUpper?.length) {
+      const lowerByTime = new Map<number, number>();
+      if (fLower) for (const pt of fLower) lowerByTime.set(pt.time, pt.value);
+      for (const pt of fUpper) {
+        points.push({
+          time: pt.time,
+          upper: pt.value,
+          lower: fLower ? (lowerByTime.get(pt.time) ?? null) : null,
+        });
+      }
+    }
+  }
+  return points;
 }
 
-function findBarIndexByTime(bars: readonly Bar[], time: number): number {
-  let lo = 0;
-  let hi = bars.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const t = bars[mid].time;
-    if (t === time) return mid;
-    if (t < time) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  return -1;
+function studyStyleFingerprint(spec: IndicatorSpec, instance: StudyInstance) {
+  const levelInputs = spec.levels?.map(lvl => (lvl.inputKey ? instance.inputs[lvl.inputKey] : undefined));
+  return JSON.stringify([instance.visible, instance.plots, instance.levels, instance.fill, levelInputs]);
 }
 
 function extremePlotColor(spec: IndicatorSpec, instance: StudyInstance, plotKey: string, value: number, fallback: string) {
@@ -202,8 +224,12 @@ export class ChartIndicators {
   private readonly rendered: RenderedStudy[] = [];
   private readonly byId = new Map<string, RenderedStudy>();
   private readonly markerColors = new Map<string, string>();
+  private readonly styleFingerprints = new Map<string, string>();
   private lastInstances: readonly StudyInstance[] = [];
   private lastBars: readonly Bar[] = [];
+  private syncedTailLen = 0;
+  private syncedTailTime = 0;
+  private syncedPrevBar: Bar | undefined;
   private lastComputed: ReadonlyMap<string, ComputedStudy> = new Map();
   private lastHoverTime: number | undefined;
 
@@ -323,30 +349,65 @@ export class ChartIndicators {
   }
 
   syncData(instances: readonly StudyInstance[], bars: readonly Bar[], computedMap: ReadonlyMap<string, ComputedStudy>) {
+    const tailIndex = bars.length - 1;
+    const canUpdateTail = this.syncedTailLen > 0 && bars.length === this.syncedTailLen && tailIndex >= 0
+      && bars[tailIndex].time >= this.syncedTailTime
+      && (bars.length < 2 || bars[bars.length - 2] === this.syncedPrevBar);
+
     for (const instance of instances) {
       const entry = this.byId.get(instance.id);
       if (!entry) continue;
       const computed = computedMap.get(instance.id);
       if (!computed) continue;
+      const incremental = canUpdateTail && this.styleFingerprints.has(instance.id) && !computed.future;
+      if (incremental) {
+        const tailTime = bars[tailIndex].time as UTCTimestamp;
+        for (const { plot, series } of entry.traces) {
+          const vals = computed.plots[plot.key] ?? [];
+          const dirs = computed.dirs?.[plot.key];
+          series.update(pointForBar(plot, instance, vals, dirs, tailIndex, tailTime));
+        }
+        if (entry.fill) {
+          const point = fillPointAt(entry.spec, bars[tailIndex], tailIndex, computed);
+          if (point) entry.fill.update(point);
+        }
+        continue;
+      }
       for (const { plot, series } of entry.traces) {
         const vals = computed.plots[plot.key] ?? [];
         const dirs = computed.dirs?.[plot.key];
-        series.setData(bars.map((bar, i) => pointForBar(plot, instance, vals, dirs, i, bar.time as UTCTimestamp)));
+        const points = bars.map((bar, i) => pointForBar(plot, instance, vals, dirs, i, bar.time as UTCTimestamp));
+        const future = computed.future?.[plot.key];
+        if (future?.length) {
+          for (const pt of future) points.push({ time: pt.time as UTCTimestamp, value: pt.value });
+        }
+        series.setData(points);
       }
       if (entry.fill) {
         entry.fill.setData(fillPointsForStudy(entry.spec, bars, computed));
       }
     }
-    this.applyStyles(instances, bars, computedMap);
+    this.syncedTailLen = bars.length;
+    this.syncedTailTime = tailIndex >= 0 ? bars[tailIndex].time : 0;
+    this.syncedPrevBar = bars.length >= 2 ? bars[bars.length - 2] : undefined;
+    this.applyStyles(instances, bars, computedMap, true);
   }
 
-  applyStyles(instances: readonly StudyInstance[], bars: readonly Bar[], computedMap: ReadonlyMap<string, ComputedStudy>) {
+  applyStyles(
+    instances: readonly StudyInstance[],
+    bars: readonly Bar[],
+    computedMap: ReadonlyMap<string, ComputedStudy>,
+    skipDataResync = false,
+  ) {
     this.lastInstances = instances;
     this.lastBars = bars;
     this.lastComputed = computedMap;
     for (const instance of instances) {
       const entry = this.byId.get(instance.id);
       if (!entry) continue;
+      const fingerprint = studyStyleFingerprint(entry.spec, instance);
+      if (this.styleFingerprints.get(instance.id) === fingerprint) continue;
+      this.styleFingerprints.set(instance.id, fingerprint);
       const computed = computedMap.get(instance.id);
       for (const { plot, series } of entry.traces) {
         const style = instance.plots[plot.key];
@@ -361,7 +422,7 @@ export class ChartIndicators {
           lastValueVisible: style.axisLabel,
           ...(plot.kind === 'line' ? { lineWidth: style.width, lineStyle: lwLineStyle(style.lineStyle) } : {}),
         });
-        if (computed && (plot.kind === 'histogram' || plot.trendFlip)) {
+        if (!skipDataResync && computed && (plot.kind === 'histogram' || plot.trendFlip)) {
           const vals = computed.plots[plot.key] ?? [];
           const dirs = computed.dirs?.[plot.key];
           series.setData(bars.map((bar, i) => pointForBar(plot, instance, vals, dirs, i, bar.time as UTCTimestamp)));
@@ -393,7 +454,7 @@ export class ChartIndicators {
   }
 
   private updateMarkerColors(time: number | undefined) {
-    const idx = time !== undefined && this.lastBars.length ? findBarIndexByTime(this.lastBars, time) : this.lastBars.length - 1;
+    const idx = time !== undefined && this.lastBars.length ? findByTime(this.lastBars, time) : this.lastBars.length - 1;
     for (const instance of this.lastInstances) {
       const entry = this.byId.get(instance.id);
       const ext = entry?.spec.fill?.extremes;
@@ -549,12 +610,15 @@ export function IndicatorLegends({
   const container = useRef<HTMLDivElement>(null);
   const studyById = new Map(studies.map(s => [s.id, s]));
 
+  const deltaPaneObj = deltaPane?.pane;
+  const deltaPaneId = deltaPane?.instance.id;
   useLayoutEffect(() => {
     const element = container.current;
     const panes = [...indicators.legends.map(({ instanceId, pane }) => ({ key: instanceId, pane })),
-      ...(deltaPane ? [{ key: deltaPane.instance.id, pane: deltaPane.pane }] : [])];
+      ...(deltaPaneObj && deltaPaneId ? [{ key: deltaPaneId, pane: deltaPaneObj }] : [])];
     if (!element || !panes.length) return;
     let frame = 0;
+    let retries = 0;
     const chartElement = chart.chartElement();
     const observed = new WeakSet<Element>();
     const observer = new ResizeObserver(schedule);
@@ -568,10 +632,15 @@ export function IndicatorLegends({
       frame = 0;
       if (!element || !host.contains(chartElement)) return;
       const rect = host.getBoundingClientRect();
+      let missed = false;
       for (const { key, pane } of panes) {
         const row = pane.getHTMLElement();
-        const legend = element.querySelector<HTMLElement>(`[data-study="${key}"]`);
-        if (!row || !legend) { schedule(); continue; }
+        const safeKey = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(key) : key.replace(/["\\]/g, '\\$&');
+        const legend = element.querySelector<HTMLElement>(`[data-study="${safeKey}"]`);
+        if (!row || !legend) {
+          missed = true;
+          continue;
+        }
         if (!observed.has(row)) {
           observed.add(row);
           observer.observe(row);
@@ -582,11 +651,15 @@ export function IndicatorLegends({
         legend.style.maxWidth = Math.max(0, chart.timeScale().width() - 16) + 'px';
         legend.style.visibility = 'visible';
       }
+      if (missed && retries < 10) {
+        retries++;
+        schedule();
+      }
     }
 
     schedule();
     return () => { observer.disconnect(); if (frame) cancelAnimationFrame(frame); };
-  }, [chart, indicators, host, deltaPane]);
+  }, [chart, indicators, host, deltaPaneObj, deltaPaneId]);
 
   const deltaStyle = deltaPane?.instance.plots.delta;
   const deltaColor = deltaPane?.value === undefined

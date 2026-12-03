@@ -1,54 +1,23 @@
 import { useEffect, useRef } from 'react';
+import { lowerBound } from './binary-search';
 import { livePrice } from './data';
-import { millisecondTime, type FeedEvent, type FeedState } from './live-feed';
+import { millisecondTime, type FeedState } from './live-feed';
+import { TraceBuffer, type TracePoint } from './trace-buffer';
 
-type Point = { time: number; value: number };
+export { TraceBuffer };
+
 const WINDOW_MS = 20000;
-const RETAIN_MS = 60000;
 const clock = new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-export class TraceBuffer {
-  readonly bids: Point[] = [];
-  readonly asks: Point[] = [];
-  readonly trades: Point[] = [];
-
-  clear() {
-    this.bids.length = this.asks.length = this.trades.length = 0;
-  }
-
-  append(event: FeedEvent) {
-    const now = event.receivedAt;
-    if (event.type === 'quote') {
-      this.add(this.bids, now, event.bid);
-      this.add(this.asks, now, event.ask);
-    } else if (event.type === 'trade' || event.type === 'execution') {
-      this.add(this.trades, now, event.price);
-    }
-  }
-
-  private add(points: Point[], time: number, value: number) {
-    const last = points.at(-1);
-    if (last?.value === value || (last && last.time > time)) return;
-    points.push({ time, value });
-    let remove = Math.max(0, points.length - 7000);
-    while (remove + 1 < points.length && points[remove + 1].time < time - RETAIN_MS) remove++;
-    if (remove) points.splice(0, remove);
-  }
-}
-
-function visible(points: Point[], since: number) {
-  let lo = 0;
-  let hi = points.length;
-  while (lo < hi) {
-    const index = (lo + hi) >>> 1;
-    if (points[index].time < since) lo = index + 1;
-    else hi = index;
-  }
+function visible(points: TracePoint[], since: number) {
+  const lo = lowerBound(points, since, point => point.time);
   return points.slice(Math.max(0, lo - 1));
 }
 
 export function RealtimeTrace({ buffer, state, phase }: { buffer: TraceBuffer; state: FeedState; phase: string }) {
   const host = useRef<HTMLCanvasElement>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
   useEffect(() => {
     const canvas = host.current;
     const ctx = canvas?.getContext('2d');
@@ -86,10 +55,11 @@ export function RealtimeTrace({ buffer, state, phase }: { buffer: TraceBuffer; s
         maximum = Math.max(maximum, value);
       }
       const margin = Math.max((maximum - minimum) * .13, maximum * .000000025);
+      const span = Math.max(1e-12, maximum - minimum + 2 * margin);
       const bottom = height - 25;
       const right = width - 75;
       const top = 19;
-      const y = (value: number) => top + (maximum + margin - value) / (maximum - minimum + 2 * margin) * (bottom - top);
+      const y = (value: number) => top + (maximum + margin - value) / span * (bottom - top);
       const x = (time: number) => Math.max(0, Math.min(right, (time - since) / WINDOW_MS * right));
       ctx.font = '11px "Segoe UI", sans-serif';
       ctx.fillStyle = '#9cadc2';
@@ -97,7 +67,7 @@ export function RealtimeTrace({ buffer, state, phase }: { buffer: TraceBuffer; s
       ctx.lineWidth = 1;
       ctx.textBaseline = 'middle';
       for (let i = 0; i <= 4; i++) {
-        const value = maximum + margin - (maximum - minimum + 2 * margin) * i / 4;
+        const value = maximum + margin - span * i / 4;
         const at = y(value);
         ctx.beginPath();
         ctx.moveTo(0, at);
@@ -126,11 +96,11 @@ export function RealtimeTrace({ buffer, state, phase }: { buffer: TraceBuffer; s
           lastY = y(point.value);
           ctx.lineTo(at, lastY);
         }
-        if (state === 'live') ctx.lineTo(right, lastY);
+        if (stateRef.current === 'live') ctx.lineTo(right, lastY);
         ctx.stroke();
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.arc(state === 'live' ? right : x(points.at(-1)!.time), lastY, 2.5, 0, Math.PI * 2);
+        ctx.arc(stateRef.current === 'live' ? right : x(points.at(-1)!.time), lastY, 2.5, 0, Math.PI * 2);
         ctx.fill();
       }
       const drawn = String(Math.max(...series.map(({ points }) => points.at(-1)?.time ?? 0)));
@@ -138,7 +108,7 @@ export function RealtimeTrace({ buffer, state, phase }: { buffer: TraceBuffer; s
     }
     frame = requestAnimationFrame(draw);
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
-  }, [buffer, state]);
+  }, [buffer]);
 
   const bid = buffer.bids.at(-1);
   const ask = buffer.asks.at(-1);

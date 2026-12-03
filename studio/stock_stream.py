@@ -12,6 +12,7 @@ import struct
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import aiohttp
 
@@ -20,16 +21,22 @@ from crocodile.core.markets.errors import MarketError, UnknownCurrencyError
 from crocodile.core.markets.exchanges import ExchangeRegistry
 from crocodile.core.util.time import now_ns
 
-if __package__:
+if TYPE_CHECKING:
     from .identity import yahoo_chart_feed
     from .live import NS_PER_MS, _Subscriber
     from .market import ApiError, JsonObject
     from .stocks import RAW_PREFIX, _selection
 else:
-    from identity import yahoo_chart_feed
-    from live import NS_PER_MS, _Subscriber
-    from market import ApiError, JsonObject
-    from stocks import RAW_PREFIX, _selection
+    if __package__:
+        from .identity import yahoo_chart_feed
+        from .live import NS_PER_MS, _Subscriber
+        from .market import ApiError, JsonObject
+        from .stocks import RAW_PREFIX, _selection
+    else:
+        from identity import yahoo_chart_feed
+        from live import NS_PER_MS, _Subscriber
+        from market import ApiError, JsonObject
+        from stocks import RAW_PREFIX, _selection
 
 log = logging.getLogger(__name__)
 
@@ -125,12 +132,13 @@ def decode_pricing(raw: bytes) -> dict[str, object]:
     return out
 
 
-def _clean_price(value: object, hint: int, scale: int) -> float | None:
+def _clean_price(value: object, hint: int | None, scale: int) -> float | None:
     if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         return None
     scaled = float(value) / (10**scale)
-    digits = max(5, min(8, hint + scale))
-    return round(scaled, digits)
+    eff_hint = 4 if hint is None else hint
+    digits = max(0, min(8, eff_hint + scale))
+    return float(round(scaled, digits))
 
 
 def _price_scale(currency: object, default_scale: int) -> int:
@@ -174,6 +182,20 @@ class StudioStockStream:
         self._worker: asyncio.Task[None] | None = None
         self._closing = False
 
+    def _start_worker(self) -> None:
+        if (self._worker is None or self._worker.done()) and self._listeners and not self._closing:
+            self._worker = asyncio.create_task(self._run())
+            self._worker.add_done_callback(self._worker_done)
+
+    def _worker_done(self, worker: asyncio.Task[None]) -> None:
+        if self._worker is worker:
+            self._worker = None
+        if not worker.cancelled():
+            exc = worker.exception()
+            if exc is not None:
+                log.error("Yahoo stock stream worker crashed", exc_info=exc)
+        self._start_worker()
+
     @asynccontextmanager
     async def subscribe(self, symbol: str) -> AsyncIterator[asyncio.Queue[JsonObject]]:
         canonical, yahoo_sym, default_scale = yahoo_stream_symbol(symbol)
@@ -181,13 +203,14 @@ class StudioStockStream:
             raise ApiError(503, "stream_closing", "Canlı hisse akışı kapanıyor.")
         if yahoo_sym not in self._listeners and len(self._listeners) >= MAX_SYMBOLS:
             raise ApiError(503, "busy", "Açık canlı hisse akışı sınırına ulaşıldı.")
-        listener = _Subscriber(frozenset({yahoo_sym}))
-        reg = _StockRegistration(listener=listener, canonical=canonical, default_scale=default_scale)
+        listener = _Subscriber(frozenset({yahoo_sym}), feed=yahoo_chart_feed(transport="stream"))
+        reg = _StockRegistration(
+            listener=listener, canonical=canonical, default_scale=default_scale
+        )
         self._listeners.setdefault(yahoo_sym, set()).add(reg)
         listener.status("live" if yahoo_sym in self._active else "connecting")
         self._changed.set()
-        if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(self._run())
+        self._start_worker()
         try:
             yield listener.queue
         finally:
@@ -196,6 +219,7 @@ class StudioStockStream:
                 regs.discard(reg)
                 if not regs:
                     del self._listeners[yahoo_sym]
+                    self._active.discard(yahoo_sym)
             self._changed.set()
 
     async def close(self) -> None:
@@ -209,8 +233,9 @@ class StudioStockStream:
         backoff = 1
         while self._listeners and not self._closing:
             connected = False
+            idle_exit = False
             try:
-                connected = await self._session_loop()
+                connected, idle_exit = await self._session_loop()
             except asyncio.CancelledError:
                 raise
             except (aiohttp.ClientError, TimeoutError, OSError, ValueError):
@@ -219,24 +244,24 @@ class StudioStockStream:
                 self._active.clear()
             if connected:
                 backoff = 1
-            if self._listeners and not self._closing:
+            if self._listeners and not self._closing and not idle_exit:
                 for regs in self._listeners.values():
                     for reg in regs:
                         reg.listener.status("reconnecting")
                 await asyncio.sleep(backoff)
                 backoff = min(16, backoff * 2)
 
-    async def _session_loop(self) -> bool:
-        async with self._session.ws_connect(
-            YAHOO_STREAM, heartbeat=15, timeout=CONNECT_TIMEOUT
-        ) as socket:
+    async def _session_loop(self) -> tuple[bool, bool]:
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            socket = await self._session.ws_connect(YAHOO_STREAM, heartbeat=15)
+        idle_exit = False
+        try:
             current: set[str] = set()
             writer = asyncio.create_task(self._sync(socket, current))
             reader = asyncio.create_task(self._read(socket))
             try:
-                done, _ = await asyncio.wait(
-                    (writer, reader), return_when=asyncio.FIRST_COMPLETED
-                )
+                done, _ = await asyncio.wait((writer, reader), return_when=asyncio.FIRST_COMPLETED)
+                idle_exit = writer in done
                 for task in done:
                     task.result()
             finally:
@@ -244,11 +269,13 @@ class StudioStockStream:
                     task.cancel()
                 with suppress(asyncio.CancelledError):
                     await asyncio.gather(writer, reader, return_exceptions=True)
-            return True
+            return True, idle_exit
+        finally:
+            with suppress(OSError, aiohttp.ClientError):
+                async with asyncio.timeout(2.0):
+                    await socket.close()
 
-    async def _sync(
-        self, socket: aiohttp.ClientWebSocketResponse, current: set[str]
-    ) -> None:
+    async def _sync(self, socket: aiohttp.ClientWebSocketResponse, current: set[str]) -> None:
         while not self._closing:
             self._changed.clear()
             desired = set(self._listeners)
@@ -259,6 +286,7 @@ class StudioStockStream:
             if to_remove:
                 await socket.send_json({"unsubscribe": to_remove})
                 current.difference_update(to_remove)
+                self._active.difference_update(to_remove)
             to_add = sorted(desired - current)
             if to_add:
                 await socket.send_json({"subscribe": to_add})
@@ -271,7 +299,11 @@ class StudioStockStream:
 
     async def _read(self, socket: aiohttp.ClientWebSocketResponse) -> None:
         async for msg in socket:
-            if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+            if msg.type in (
+                aiohttp.WSMsgType.CLOSED,
+                aiohttp.WSMsgType.CLOSING,
+                aiohttp.WSMsgType.ERROR,
+            ):
                 break
             if msg.type != aiohttp.WSMsgType.TEXT:
                 continue
@@ -298,10 +330,19 @@ class StudioStockStream:
             raw_time = decoded.get("time")
             time_ms = raw_time if isinstance(raw_time, int) and raw_time > 0 else received_ms
             hint_raw = decoded.get("price_hint")
-            hint = hint_raw if isinstance(hint_raw, int) and 0 <= hint_raw <= 8 else 4
-            phase = _MARKET_PHASE.get(decoded.get("market_hours"), "regular")  # type: ignore[arg-type]
+            hint: int | None = (
+                hint_raw if isinstance(hint_raw, int) and 0 <= hint_raw <= 8 else None
+            )
+            raw_phase = decoded.get("market_hours")
+            phase = (
+                _MARKET_PHASE.get(raw_phase, "regular") if isinstance(raw_phase, int) else "regular"
+            )
             chg = decoded.get("change_percent")
-            chg_pct = round(float(chg), 4) if isinstance(chg, (int, float)) and math.isfinite(chg) else None
+            chg_pct = (
+                round(float(chg), 4)
+                if isinstance(chg, (int, float)) and math.isfinite(chg)
+                else None
+            )
             day_vol = decoded.get("day_volume")
             last_size = decoded.get("last_size")
             currency = decoded.get("currency")
@@ -322,13 +363,16 @@ class StudioStockStream:
                     "sourceTimeNs": str(time_ms * NS_PER_MS),
                     "receivedAt": received_ms,
                     "session": phase,
-                    "dayVolume": day_vol if isinstance(day_vol, int) and day_vol >= 0 else None,
-                    "lastSize": last_size if isinstance(last_size, int) and last_size >= 0 else None,
+                    "dayVolume": (day_vol if isinstance(day_vol, int) and day_vol >= 0 else None),
+                    "lastSize": (
+                        last_size if isinstance(last_size, int) and last_size >= 0 else None
+                    ),
                     "bid": _clean_price(decoded.get("bid"), hint, scale),
                     "ask": _clean_price(decoded.get("ask"), hint, scale),
                 }
                 listener = reg.listener
-                if listener.queue.full():
+                needed = 1 if listener.state == "live" else 2
+                if listener.queue.qsize() > listener.queue.maxsize - needed:
                     listener.mark_gap("queue_overflow")
                 else:
                     listener.status("live")

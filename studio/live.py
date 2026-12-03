@@ -10,7 +10,7 @@ import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import aiohttp
 
@@ -19,12 +19,16 @@ from crocodile.core.util.time import now_ns
 from crocodile.crypto.exchanges.binance.backfill import parse_klines_page
 from crocodile.crypto.exchanges.binance.normalize import normalize_message
 
-if __package__:
-    from .identity import binance_spot_feed
+if TYPE_CHECKING:
+    from .identity import FeedIdentity, binance_spot_feed
     from .market import INTERVALS, ApiError, JsonObject, _spot_pair
 else:
-    from identity import binance_spot_feed
-    from market import INTERVALS, ApiError, JsonObject, _spot_pair
+    if __package__:
+        from .identity import FeedIdentity, binance_spot_feed
+        from .market import INTERVALS, ApiError, JsonObject, _spot_pair
+    else:
+        from identity import FeedIdentity, binance_spot_feed
+        from market import INTERVALS, ApiError, JsonObject, _spot_pair
 
 log = logging.getLogger(__name__)
 
@@ -41,7 +45,7 @@ NS_PER_SECOND = 1_000_000_000
 MAX_WIRE_INT = 2**53 - 1
 
 State = Literal["connecting", "live", "reconnecting"]
-GapReason = Literal["upstream_disconnect", "trade_id_gap", "queue_overflow"]
+GapReason = Literal["upstream_disconnect", "trade_id_gap", "queue_overflow", "provider_unavailable"]
 STREAM_FEED = binance_spot_feed("stream")
 
 
@@ -176,6 +180,7 @@ def _market_event(stream: str, wire: JsonObject, local_ns: int) -> JsonObject | 
 @dataclass(eq=False, slots=True)
 class _Subscriber:
     streams: frozenset[str]
+    feed: FeedIdentity = field(default_factory=lambda: STREAM_FEED)
     queue: asyncio.Queue[JsonObject] = field(default_factory=lambda: asyncio.Queue(QUEUE_SIZE))
     state: State | None = None
     gap: bool = False
@@ -195,7 +200,7 @@ class _Subscriber:
             self.queue.get_nowait()
             self.queue.task_done()
         self.gap = True
-        details = {"reason": reason, "resyncBars": True}
+        details: JsonObject = {"reason": reason, "resyncBars": True}
         if expected_id is not None and received_id is not None:
             details.update(expectedId=str(expected_id), receivedId=str(received_id))
         self._queue_status("reconnecting", details)
@@ -205,7 +210,7 @@ class _Subscriber:
             "type": "status",
             "state": state,
             "receivedAt": now_ns() // NS_PER_MS,
-            "feed": STREAM_FEED,
+            "feed": self.feed,
             "coverage": "gap" if self.gap else "unknown",
             **(details or {}),
         }
@@ -309,12 +314,16 @@ class StudioLive:
             self._worker.add_done_callback(self._worker_finished)
 
     def _worker_finished(self, worker: asyncio.Task[None]) -> None:
-        self._worker = None
+        if self._worker is worker:
+            self._worker = None
         if worker.cancelled():
             # A subscriber can arrive while the previous socket's idle close is finishing.
             self._start()
-        elif error := worker.exception():
+        elif (error := worker.exception()) is not None:
             log.error("Studio Binance live worker stopped", exc_info=error)
+        else:
+            # Clean loop exit (e.g. last subscriber disconnected right before a new subscribe).
+            self._start()
 
     async def _run(self) -> None:
         backoff = 0.5

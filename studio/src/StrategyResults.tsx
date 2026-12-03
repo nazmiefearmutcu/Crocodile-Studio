@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { AreaSeries, ColorType, LineSeries, createChart, type Time, type UTCTimestamp } from 'lightweight-charts';
+import { AreaSeries, LineSeries, createChart, type Time, type UTCTimestamp } from 'lightweight-charts';
 import { Download } from 'lucide-react';
-import { localChartTick } from './chart-time';
-import { amount, download, intervalLabel, percent, price, shortSymbol, timestamp, tone } from './data';
+import { baseChartOptions, CHART_COLORS } from './chart-theme';
+import { amount, download, intervalLabel, percent, price, ratio, shortSymbol, timestamp, tone } from './data';
 import { reasonNames, runNames, type CurvePoint, type StrategyQuery, type StrategyReport, type StrategyRun, type Trade } from './strategy-model';
 
 function EquityChart({ curve, precise }: { curve: CurvePoint[]; precise: boolean }) {
@@ -10,17 +10,12 @@ function EquityChart({ curve, precise }: { curve: CurvePoint[]; precise: boolean
   const [hover, setHover] = useState<CurvePoint>();
   useEffect(() => {
     if (!host.current || !curve.length) return;
-    const chart = createChart(host.current, {
-      autoSize: true,
-      layout: {
-        background: { type: ColorType.Solid, color: '#101c2d' }, textColor: '#9cadc2', attributionLogo: false,
-        panes: { separatorColor: '#26394f', separatorHoverColor: '#40546e' },
-      },
-      grid: { horzLines: { color: '#25374d' }, vertLines: { color: '#20314866' } },
-      timeScale: { borderColor: '#26394f', timeVisible: true, secondsVisible: precise, tickMarkFormatter: localChartTick },
-      rightPriceScale: { borderColor: '#26394f' },
-      localization: { locale: 'tr-TR', priceFormatter: price, timeFormatter: (value: Time) => timestamp(Number(value)) },
-    });
+    const chart = createChart(host.current, baseChartOptions({
+      textColor: CHART_COLORS.mutedText,
+      horzGridColor: '#25374d',
+      timeScale: { secondsVisible: precise },
+      localization: { priceFormatter: price, timeFormatter: (value: Time) => timestamp(Number(value)) },
+    }));
     const equity = chart.addSeries(LineSeries, { color: '#85f0d4', priceLineVisible: false, lineWidth: 2 });
     const baseline = chart.addSeries(LineSeries, { color: '#aab3ff', priceLineVisible: false, lineWidth: 1 });
     const drawdown = chart.addSeries(AreaSeries, {
@@ -103,8 +98,9 @@ function TradeLedger({ run }: { run: StrategyRun }) {
 }
 
 export function StrategyResults({ report, query, changed }: { report: StrategyReport; query: StrategyQuery; changed: boolean }) {
-  const [view, setView] = useState(report.runs[0].label);
+  const [view, setView] = useState(report.runs[0]?.label ?? 'single');
   const run = report.runs.find(candidate => candidate.label === view) ?? report.runs[0];
+  if (!run) return <section className="strategy-results empty" aria-label="Test sonuçları"><p className="muted">Bu test dönemi için sonuç üretilemedi.</p></section>;
   const { metrics } = run.result;
   const currency = report.scope.currency;
   return <section className="strategy-results" aria-label="Test sonuçları">
@@ -142,7 +138,11 @@ export function StrategyResults({ report, query, changed }: { report: StrategyRe
     <EquityChart key={`equity-${run.label}`} curve={run.result.curve} precise={report.scope.interval === '1s'} />
     <div className="strategy-stat-grid">
       <div><span>Kazanma oranı</span><b>{percent(metrics.winRatePct)}</b></div>
-      <div><span>Kâr faktörü</span><b>{price(metrics.profitFactor)}</b></div>
+      <div><span>Kâr faktörü</span><b>{ratio(metrics.profitFactor)}</b></div>
+      <div><span title="Yıllıklandırılmış Sharpe oranı (risksiz getiri Rf = %0)">Sharpe oranı (Rf=0)</span><b>{ratio(metrics.sharpeRatio)}</b></div>
+      <div><span>Beklenen değer</span><b className={tone(metrics.expectancy)}>{price(metrics.expectancy)}{metrics.expectancyPct != null ? ` (${percent(metrics.expectancyPct)})` : ''}</b></div>
+      <div><span>Ort. kâr / Ort. zarar</span><b>{price(metrics.avgWin)} / {price(metrics.avgLoss)}</b></div>
+      <div><span>Azami ardışık zarar</span><b>{metrics.maxConsecutiveLosses ?? 0}</b></div>
       <div><span>Gerçekleşen K/Z</span><b className={tone(metrics.realizedPnl)}>{price(metrics.realizedPnl)}</b></div>
       <div><span>Toplam komisyon</span><b>{price(metrics.fees)}</b></div>
       <div><span>Pozisyonda geçen bar</span><b>{percent(metrics.exposurePct)}</b></div>

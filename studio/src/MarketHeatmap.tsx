@@ -5,6 +5,7 @@ type Rect = { x: number; y: number; width: number; height: number };
 const compactVolume = new Intl.NumberFormat('tr-TR', { notation: 'compact', maximumSignificantDigits: 2 });
 
 function tileBounds(rows: MarketRow[], width: number, height: number) {
+  if (!rows.length) return [];
   // Square-root scaling keeps low-volume pairs visible in a highly skewed market.
   const largestVolume = Math.max(1, rows[0].quoteVolume);
   const weights = rows.map(row => Math.sqrt(row.quoteVolume / largestVolume) + 0.02);
@@ -56,6 +57,7 @@ export function MarketHeatmap({ rows, onOpen }: { rows: MarketRow[]; onOpen: (sy
     return () => observer.disconnect();
   }, []);
 
+  if (!rows.length) return null;
   const width = Math.min(availableWidth, 152 * rows.length);
   const height = width ? Math.min(76 + 64 * Math.sqrt(rows.length - 1), Math.max(76, width * .38, rows.length * 2900 / width)) : 0;
   const bounds = width ? tileBounds(rows, width, height) : [];

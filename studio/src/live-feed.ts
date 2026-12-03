@@ -30,6 +30,31 @@ function keepLastTrade<T>(trades: Map<string, T>, symbol: string, trade: T) {
   if (trades.size > 128 && oldest !== undefined) trades.delete(oldest);
 }
 
+function jitteredBackoff(baseMs: number) {
+  return Math.round(baseMs * (0.75 + Math.random() * 0.5));
+}
+
+function openResilientSocket(
+  url: string,
+  onMessage: (ws: WebSocket, raw: string) => void,
+  onDisconnect: (ws: WebSocket) => void,
+) {
+  let socket: WebSocket | undefined;
+  try {
+    socket = new WebSocket(url);
+  } catch {
+    return undefined;
+  }
+  const current = socket;
+  current.onmessage = event => {
+    onMessage(current, String(event.data));
+  };
+  current.onclose = () => {
+    onDisconnect(current);
+  };
+  return current;
+}
+
 export function useMarketFeed(symbol: string | null, interval?: Interval, onEvents?: (events: FeedEvent[]) => void,
   { quotes = false, equity = false, equityScope, onMessage, onDiscontinuity }: FeedOptions = {}) {
   const key = symbol === null ? '' : `${symbol}:${interval ?? ''}:${quotes}:${equityScope ?? equity}`;
@@ -68,7 +93,7 @@ export function useMarketFeed(symbol: string | null, interval?: Interval, onEven
       raf = undefined;
       timerFrame = undefined;
       if (closed) return;
-      const events = pending;
+      const events = pending.length ? pending : emptyEvents;
       pending = [];
       if (events.length) subscriber.current?.(events);
       if (events.some(event => event.type === 'trade' || event.type === 'bar')) candleRevision++;
@@ -82,11 +107,12 @@ export function useMarketFeed(symbol: string | null, interval?: Interval, onEven
     }
 
     function visibilityChanged() {
+      const hadScheduled = raf !== undefined || timerFrame !== undefined;
       if (raf !== undefined) cancelAnimationFrame(raf);
       if (timerFrame !== undefined) window.clearTimeout(timerFrame);
       raf = undefined;
       timerFrame = undefined;
-      publish();
+      if (hadScheduled) publish();
     }
 
     function restartCoverage() {
@@ -99,48 +125,70 @@ export function useMarketFeed(symbol: string | null, interval?: Interval, onEven
       discontinuity.current?.();
     }
 
+    function scheduleReconnect() {
+      if (closed) return;
+      timer = window.setTimeout(connect, jitteredBackoff(backoff));
+      backoff = Math.min(10000, backoff * 2);
+    }
+
+    function handleDisconnect() {
+      if (closed) return;
+      status = 'reconnecting';
+      if (!equity && receivedMarketData) restartCoverage();
+      else pending = [];
+      receivedMarketData = false;
+      publish();
+      scheduleReconnect();
+    }
+
     function connect() {
       if (closed) return;
-      socket = new WebSocket(url);
-      socket.onmessage = event => {
-        let incoming: FeedStatus | FeedEvent;
-        try { incoming = JSON.parse(String(event.data)); } catch { return; }
-        if (incoming.type === 'status') {
-          status = incoming.state;
-          if (incoming.coverage === 'gap') coverage = 'gap';
-          if (incoming.resyncBars) restartCoverage();
-          else if (status !== 'live') pending = [];
-        } else if (incoming.type === 'trade' || incoming.type === 'bar' || incoming.type === 'quote' || incoming.type === 'execution') {
-          const feed = incoming.feed;
-          if (equity ? feed?.provider !== 'alpaca' || (equityScope && feed.scope !== equityScope) : !sameFeed(feed, binanceSpot)) return;
-          status = 'live';
-          receivedMarketData = true;
-          backoff = 500;
-          if (incoming.type === 'trade' && incoming.lastId > (spotTrades.get(feedSymbol)?.lastId ?? -1)) {
-            keepLastTrade(spotTrades, feedSymbol, incoming);
-          }
-          const executionKey = `${feed?.scope}:${feedSymbol}`;
-          if (incoming.type === 'execution' && incoming.time >= (equityTrades.get(executionKey)?.time ?? 0)) {
-            keepLastTrade(equityTrades, executionKey, incoming);
-          }
-          if (incoming.type === 'quote') quote = incoming;
-          if (incoming.type === 'bar') barUpdatedAt = Math.max(barUpdatedAt ?? 0, incoming.eventTime);
-          direct.current?.(incoming);
-          pending.push(incoming);
-          if (pending.length >= 2048) socket?.close();
-        } else return;
-        publish();
-      };
-      socket.onclose = () => {
-        if (closed) return;
-        status = 'reconnecting';
-        if (!equity && receivedMarketData) restartCoverage();
-        else pending = [];
-        receivedMarketData = false;
-        publish();
-        timer = window.setTimeout(connect, backoff);
-        backoff = Math.min(10000, backoff * 2);
-      };
+      const ws = openResilientSocket(
+        url.toString(),
+        (activeWs, raw) => {
+          if (closed || activeWs !== socket) return;
+          let incoming: FeedStatus | FeedEvent;
+          try { incoming = JSON.parse(raw); } catch { return; }
+          if (incoming.type === 'status') {
+            status = incoming.state;
+            if (incoming.coverage === 'gap') coverage = 'gap';
+            if (incoming.resyncBars) restartCoverage();
+            else if (status !== 'live') pending = [];
+          } else if (incoming.type === 'trade' || incoming.type === 'bar' || incoming.type === 'quote' || incoming.type === 'execution') {
+            const feed = incoming.feed;
+            if (equity ? feed?.provider !== 'alpaca' || (equityScope && feed.scope !== equityScope) : !sameFeed(feed, binanceSpot)) return;
+            status = 'live';
+            receivedMarketData = true;
+            backoff = 500;
+            if (incoming.type === 'trade' && incoming.lastId > (spotTrades.get(feedSymbol)?.lastId ?? -1)) {
+              keepLastTrade(spotTrades, feedSymbol, incoming);
+            }
+            const executionKey = `${feed?.scope}:${feedSymbol}`;
+            if (incoming.type === 'execution' && incoming.time >= (equityTrades.get(executionKey)?.time ?? 0)) {
+              keepLastTrade(equityTrades, executionKey, incoming);
+            }
+            if (incoming.type === 'quote') quote = incoming;
+            if (incoming.type === 'bar') barUpdatedAt = Math.max(barUpdatedAt ?? 0, incoming.eventTime);
+            direct.current?.(incoming);
+            pending.push(incoming);
+            if (pending.length >= 2048) {
+              activeWs.onmessage = null;
+              activeWs.close();
+            }
+          } else return;
+          publish();
+        },
+        activeWs => {
+          if (activeWs !== socket) return;
+          socket = undefined;
+          handleDisconnect();
+        },
+      );
+      if (!ws) {
+        handleDisconnect();
+        return;
+      }
+      socket = ws;
     }
 
     connect();
@@ -155,6 +203,7 @@ export function useMarketFeed(symbol: string | null, interval?: Interval, onEven
         socket.onmessage = null;
         socket.onclose = null;
         socket.close();
+        socket = undefined;
       }
     };
   }, [symbol, interval, key, quotes, equity, equityScope]);
@@ -337,6 +386,12 @@ export class StockLiveCandles {
     this.lastDayKey = undefined;
   }
 
+  pruneBefore(cutoffTime: number) {
+    for (const time of this.candles.keys()) {
+      if (time < cutoffTime) this.candles.delete(time);
+    }
+  }
+
   apply(
     ticks: StockTick[],
     interval: Interval,
@@ -410,11 +465,17 @@ export class StockLiveCandles {
   }
 }
 
-export function useStockStream(symbol: string | null, onTicks?: (ticks: StockTick[]) => void) {
+export function useStockStream(
+  symbol: string | null,
+  onTicks?: (ticks: StockTick[]) => void,
+  onDiscontinuity?: () => void,
+) {
   const key = symbol ?? '';
   const [frame, setFrame] = useState<StockFrame>();
   const handler = useRef(onTicks);
+  const discontinuity = useRef(onDiscontinuity);
   handler.current = onTicks;
+  discontinuity.current = onDiscontinuity;
 
   useEffect(() => {
     if (!symbol) return;
@@ -429,6 +490,7 @@ export function useStockStream(symbol: string | null, onTicks?: (ticks: StockTic
     let backoff = 500;
     let status: FeedState = 'connecting';
     let revision = 0;
+    let hadTick = false;
     let pending: StockTick[] = [];
 
     function dispatch() {
@@ -451,38 +513,63 @@ export function useStockStream(symbol: string | null, onTicks?: (ticks: StockTic
     }
 
     function visibilityChanged() {
+      const hadScheduled = raf !== undefined || timerFrame !== undefined;
       if (raf !== undefined) cancelAnimationFrame(raf);
       if (timerFrame !== undefined) window.clearTimeout(timerFrame);
       raf = undefined;
       timerFrame = undefined;
+      if (hadScheduled) publish();
+    }
+
+    function triggerDiscontinuity() {
+      pending = [];
+      hadTick = false;
+      revision++;
+      discontinuity.current?.();
+    }
+
+    function handleDisconnect() {
+      if (closed) return;
+      status = 'reconnecting';
+      if (hadTick) triggerDiscontinuity();
+      else pending = [];
       publish();
+      timer = window.setTimeout(connect, jitteredBackoff(backoff));
+      backoff = Math.min(10000, backoff * 2);
     }
 
     function connect() {
       if (closed) return;
-      socket = new WebSocket(url);
-      socket.onmessage = event => {
-        let incoming: FeedStatus | StockTick;
-        try { incoming = JSON.parse(String(event.data)); } catch { return; }
-        if (incoming.type === 'status') {
-          status = incoming.state;
-        } else if (incoming.type === 'tick' && incoming.symbol === streamSymbol) {
-          status = 'live';
-          backoff = 500;
-          latestStockTicks.set(streamSymbol, incoming);
-          pending.push(incoming);
-          if (pending.length > 512) pending = pending.slice(-256);
-        } else return;
-        publish();
-      };
-      socket.onclose = () => {
-        if (closed) return;
-        status = 'reconnecting';
-        pending = [];
-        publish();
-        timer = window.setTimeout(connect, backoff);
-        backoff = Math.min(10000, backoff * 2);
-      };
+      const ws = openResilientSocket(
+        url.toString(),
+        (activeWs, raw) => {
+          if (closed || activeWs !== socket) return;
+          let incoming: FeedStatus | StockTick;
+          try { incoming = JSON.parse(raw); } catch { return; }
+          if (incoming.type === 'status') {
+            status = incoming.state;
+            if (incoming.resyncBars) triggerDiscontinuity();
+          } else if (incoming.type === 'tick' && incoming.symbol === streamSymbol) {
+            status = 'live';
+            hadTick = true;
+            backoff = 500;
+            keepLastTrade(latestStockTicks, streamSymbol, incoming);
+            pending.push(incoming);
+            if (pending.length > 512) pending = pending.slice(-256);
+          } else return;
+          publish();
+        },
+        activeWs => {
+          if (activeWs !== socket) return;
+          socket = undefined;
+          handleDisconnect();
+        },
+      );
+      if (!ws) {
+        handleDisconnect();
+        return;
+      }
+      socket = ws;
     }
 
     connect();
@@ -497,6 +584,7 @@ export function useStockStream(symbol: string | null, onTicks?: (ticks: StockTic
         socket.onmessage = null;
         socket.onclose = null;
         socket.close();
+        socket = undefined;
       }
     };
   }, [symbol, key]);

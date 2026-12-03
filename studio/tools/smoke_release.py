@@ -13,11 +13,18 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from zipfile import ZipFile
 
-from package_release import PREFIX, verify_release
+if TYPE_CHECKING:
+    from .package_release import PREFIX, verify_release
+else:
+    if __package__:
+        from .package_release import PREFIX, verify_release
+    else:
+        from package_release import PREFIX, verify_release
 
 HTTP = build_opener(ProxyHandler({}))
 RULE = {
@@ -31,14 +38,16 @@ RULE = {
 }
 
 
-def http(origin: str, path: str, method: str = "GET", body: dict | None = None) -> bytes:
+def http(
+    origin: str, path: str, method: str = "GET", body: dict[str, object] | None = None
+) -> bytes:
     payload = json.dumps(body).encode() if body is not None else None
     request = Request(origin + path, data=payload, method=method)
     if payload is not None:
         request.add_header("Content-Type", "application/json")
         request.add_header("Origin", origin)
     with HTTP.open(request, timeout=3) as response:
-        return response.read()
+        return bytes(response.read())
 
 
 @contextmanager
@@ -80,7 +89,11 @@ def server(project: Path, state: Path, data: Path) -> Iterator[str]:
                 except URLError:
                     time.sleep(0.08)
                     continue
-                if health["engine"] != "Crocodile" or health["equityLive"] is not None:
+                if (
+                    health["engine"] != "Crocodile"
+                    or health["equityLive"] is not None
+                    or not isinstance(health.get("version"), str)
+                ):
                     raise RuntimeError("Unexpected isolated package health")
                 break
             else:
@@ -96,7 +109,7 @@ def server(project: Path, state: Path, data: Path) -> Iterator[str]:
                     process.kill()
 
 
-def smoke(archive: Path, legacy: Path | None) -> dict:
+def smoke(archive: Path, legacy: Path | None) -> dict[str, object]:
     manifest = verify_release(archive)
     with tempfile.TemporaryDirectory(prefix="studio-release-smoke-") as directory:
         work = Path(directory)

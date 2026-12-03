@@ -1,20 +1,45 @@
-import type { Bar, Interval } from '../data';
+import { projectedChartTime } from '../chart-time';
+import { seconds, type Bar, type Interval } from '../data';
 import {
   alma, atr, dema, ema, extractSource, hma, lsma, ma, rma, roc, rollingHighest, rollingLowest,
   rollingStd, rsiValues, sma, tema, trueRange, vwma, wma,
 } from './math';
 import type { SourceType, StudyInstance } from './types';
 
+export type FuturePoint = {
+  time: number;
+  value: number;
+};
+
 export type ComputedStudy = {
   plots: Record<string, (number | null)[]>;
   dirs?: Record<string, (1 | -1 | null)[]>;
+  future?: Record<string, FuturePoint[]>;
 };
 
 export type ComputeContext = {
   vwapTimeZone?: string;
   interval: Interval;
   stock: boolean;
+  futureSessions?: number[];
+  sessionHours?: number;
 };
+
+type BarColumns = {
+  closes: number[];
+  highs: number[];
+  lows: number[];
+  volumes: (number | null)[];
+};
+
+function extractBarColumns(bars: readonly Bar[]): BarColumns {
+  return {
+    closes: bars.map(b => b.close),
+    highs: bars.map(b => b.high),
+    lows: bars.map(b => b.low),
+    volumes: bars.map(b => (b.volume !== null && Number.isFinite(b.volume) && b.volume >= 0 ? b.volume : null)),
+  };
+}
 
 const num = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
 const str = (v: unknown, fallback: string) => (typeof v === 'string' ? v : fallback);
@@ -25,36 +50,128 @@ function nulls(n: number): (number | null)[] {
   return new Array(n).fill(null);
 }
 
-function sessionBuckets(bars: readonly Bar[], anchor: string, timeZone = 'UTC'): string[] {
-  if (anchor === 'week') {
-    return bars.map(b => {
-      const d = new Date(b.time * 1000);
-      const day = d.getUTCDay() || 7;
-      const mon = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - day + 1));
-      return `${mon.getUTCFullYear()}-${mon.getUTCMonth()}-${mon.getUTCDate()}`;
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
+
+function resolveTimeZone(timeZone?: string): string {
+  const candidate = timeZone?.trim() || 'UTC';
+  if (dtfCache.has(candidate)) return candidate;
+  try {
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: candidate,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
     });
+    dtfCache.set(candidate, fmt);
+    return candidate;
+  } catch {
+    if (!dtfCache.has('UTC')) {
+      dtfCache.set('UTC', new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'UTC',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        weekday: 'short',
+      }));
+    }
+    return 'UTC';
+  }
+}
+
+const WEEKDAY_OFFSET: Record<string, number> = {
+  Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6,
+};
+
+function datePartsInZone(epochSec: number, tz: string): { year: number; month: number; day: number; dow: number } {
+  const fmt = dtfCache.get(tz)!;
+  const parts = fmt.formatToParts(epochSec * 1000);
+  let year = 1970, month = 1, day = 1, dow = 0;
+  for (const part of parts) {
+    if (part.type === 'year') year = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'day') day = Number(part.value);
+    else if (part.type === 'weekday') dow = WEEKDAY_OFFSET[part.value] ?? 0;
+  }
+  return { year, month, day, dow };
+}
+
+function sessionBuckets(bars: readonly Bar[], anchor: string, timeZone = 'UTC'): string[] {
+  const tz = resolveTimeZone(timeZone);
+  if (anchor === 'year') {
+    return bars.map(b => String(datePartsInZone(b.time, tz).year));
   }
   if (anchor === 'month') {
     return bars.map(b => {
-      const d = new Date(b.time * 1000);
-      return `${d.getUTCFullYear()}-${d.getUTCMonth()}`;
+      const p = datePartsInZone(b.time, tz);
+      return `${p.year}-${String(p.month).padStart(2, '0')}`;
     });
   }
-  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
-  return bars.map(b => fmt.format(b.time * 1000));
+  if (anchor === 'week') {
+    return bars.map(b => {
+      const p = datePartsInZone(b.time, tz);
+      const mon = new Date(Date.UTC(p.year, p.month - 1, p.day - p.dow));
+      return `${mon.getUTCFullYear()}-${String(mon.getUTCMonth() + 1).padStart(2, '0')}-${String(mon.getUTCDate()).padStart(2, '0')}`;
+    });
+  }
+  return bars.map(b => {
+    const p = datePartsInZone(b.time, tz);
+    return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+  });
+}
+
+function isCryptoUtcBoundary(epochSec: number, anchor: string): boolean {
+  if (anchor === 'week') {
+    // Unix epoch 1970-01-01 was Thursday; +4 days anchors Monday 00:00 UTC.
+    const shifted = epochSec - 4 * 86400;
+    return ((shifted % 604800) + 604800) % 604800 === 0;
+  }
+  if (anchor === 'month') {
+    if (((epochSec % 86400) + 86400) % 86400 !== 0) return false;
+    return new Date(epochSec * 1000).getUTCDate() === 1;
+  }
+  return ((epochSec % 86400) + 86400) % 86400 === 0;
+}
+
+function projectTail(
+  values: readonly (number | null)[],
+  bars: readonly Bar[],
+  offset: number,
+  ctx: ComputeContext,
+): FuturePoint[] {
+  const n = bars.length;
+  if (n === 0 || offset <= 0) return [];
+  const anchor = bars[n - 1].time;
+  const out: FuturePoint[] = [];
+  for (let k = 1; k <= offset; k++) {
+    const idx = n - offset - 1 + k;
+    if (idx < 0 || idx >= n) continue;
+    const v = values[idx];
+    if (v === null || !Number.isFinite(v)) continue;
+    out.push({
+      time: projectedChartTime(anchor, k, ctx.interval, ctx.stock, ctx.futureSessions),
+      value: v,
+    });
+  }
+  return out;
+}
+
+function defaultSessionHours(tz: string): number {
+  if (tz === 'Europe/Istanbul') return 8;
+  if (tz === 'Europe/London') return 8.5;
+  if (tz === 'Asia/Tokyo') return 5;
+  return 6.5;
 }
 
 export function computeIndicator(
   bars: readonly Bar[],
   instance: StudyInstance,
   ctx: ComputeContext,
+  cols?: BarColumns,
 ): ComputedStudy {
   const n = bars.length;
   const inp = instance.inputs;
-  const closes = bars.map(b => b.close);
-  const highs = bars.map(b => b.high);
-  const lows = bars.map(b => b.low);
-  const volumes = bars.map(b => (b.volume !== null && Number.isFinite(b.volume) && b.volume >= 0 ? b.volume : null));
+  const { closes, highs, lows, volumes } = cols ?? extractBarColumns(bars);
 
   switch (instance.type) {
     // ── Moving Averages ──
@@ -133,13 +250,19 @@ export function computeIndicator(
         }
         if (i + disp < n) chikou[i] = closes[i + disp];
       }
-      return { plots: { conversion, base, chikou, spanA, spanB } };
+      const futureSpanA = projectTail(leadA, bars, disp, ctx);
+      const futureSpanB = projectTail(leadB, bars, disp, ctx);
+      const future = (futureSpanA.length || futureSpanB.length)
+        ? { ...(futureSpanA.length ? { spanA: futureSpanA } : {}), ...(futureSpanB.length ? { spanB: futureSpanB } : {}) }
+        : undefined;
+      return { plots: { conversion, base, chikou, spanA, spanB }, ...(future ? { future } : {}) };
     }
 
     case 'psar': {
-      const start = num(inp.start, 0.02);
-      const inc = num(inp.increment, 0.02);
-      const maxAf = num(inp.maximum, 0.2);
+      const rawStart = num(inp.start, 0.02);
+      const inc = Math.max(0, num(inp.increment, 0.02));
+      const maxAf = Math.max(0.0001, num(inp.maximum, 0.2));
+      const start = Math.min(Math.max(0.0001, rawStart), maxAf);
       const out = nulls(n);
       const dirArr: (1 | -1 | null)[] = new Array(n).fill(null);
       if (n >= 2) {
@@ -147,31 +270,48 @@ export function computeIndicator(
         let af = start;
         let ep = up ? bars[1].high : bars[1].low;
         let sar = up ? bars[0].low : bars[0].high;
-        for (let i = 1; i < n; i++) {
-          if (i > 1) {
-            sar = sar + af * (ep - sar);
-            if (up) {
-              sar = Math.min(sar, bars[i - 1].low, bars[i - 2].low);
-              if (bars[i].low < sar) {
-                up = false;
-                sar = ep;
-                ep = bars[i].low;
-                af = start;
-              } else if (bars[i].high > ep) {
-                ep = bars[i].high;
-                af = Math.min(maxAf, af + inc);
-              }
-            } else {
-              sar = Math.max(sar, bars[i - 1].high, bars[i - 2].high);
-              if (bars[i].high > sar) {
-                up = true;
-                sar = ep;
-                ep = bars[i].high;
-                af = start;
-              } else if (bars[i].low < ep) {
-                ep = bars[i].low;
-                af = Math.min(maxAf, af + inc);
-              }
+        if (up) {
+          if (bars[1].low <= sar) {
+            up = false;
+            sar = Math.max(bars[0].high, bars[1].high);
+            ep = bars[1].low;
+            af = start;
+          } else if (bars[1].high > bars[0].high) {
+            af = Math.min(maxAf, start + inc);
+          }
+        } else if (bars[1].high >= sar) {
+          up = true;
+          sar = Math.min(bars[0].low, bars[1].low);
+          ep = bars[1].high;
+          af = start;
+        } else if (bars[1].low < bars[0].low) {
+          af = Math.min(maxAf, start + inc);
+        }
+        out[1] = sar;
+        dirArr[1] = up ? 1 : -1;
+        for (let i = 2; i < n; i++) {
+          sar = sar + af * (ep - sar);
+          if (up) {
+            sar = Math.min(sar, bars[i - 1].low, bars[i - 2].low);
+            if (bars[i].low <= sar) {
+              up = false;
+              sar = Math.max(ep, bars[i].high, bars[i - 1].high);
+              ep = bars[i].low;
+              af = start;
+            } else if (bars[i].high > ep) {
+              ep = bars[i].high;
+              af = Math.min(maxAf, af + inc);
+            }
+          } else {
+            sar = Math.max(sar, bars[i - 1].high, bars[i - 2].high);
+            if (bars[i].high >= sar) {
+              up = true;
+              sar = Math.min(ep, bars[i].low, bars[i - 1].low);
+              ep = bars[i].high;
+              af = start;
+            } else if (bars[i].low < ep) {
+              ep = bars[i].low;
+              af = Math.min(maxAf, af + inc);
             }
           }
           out[i] = sar;
@@ -185,17 +325,32 @@ export function computeIndicator(
       const hl2 = extractSource(bars, 'hl2');
       const shift = (arr: (number | null)[], offset: number) =>
         arr.map((_, i) => (i - offset >= 0 ? arr[i - offset] : null));
+      const rawJaw = rma(hl2, num(inp.jawLength, 13));
+      const rawTeeth = rma(hl2, num(inp.teethLength, 8));
+      const rawLips = rma(hl2, num(inp.lipsLength, 5));
+      const fJaw = projectTail(rawJaw, bars, 8, ctx);
+      const fTeeth = projectTail(rawTeeth, bars, 5, ctx);
+      const fLips = projectTail(rawLips, bars, 3, ctx);
+      const future = (fJaw.length || fTeeth.length || fLips.length)
+        ? {
+          ...(fJaw.length ? { jaw: fJaw } : {}),
+          ...(fTeeth.length ? { teeth: fTeeth } : {}),
+          ...(fLips.length ? { lips: fLips } : {}),
+        }
+        : undefined;
       return {
         plots: {
-          jaw: shift(rma(hl2, num(inp.jawLength, 13)), 8),
-          teeth: shift(rma(hl2, num(inp.teethLength, 8)), 5),
-          lips: shift(rma(hl2, num(inp.lipsLength, 5)), 3),
+          jaw: shift(rawJaw, 8),
+          teeth: shift(rawTeeth, 5),
+          lips: shift(rawLips, 3),
         },
+        ...(future ? { future } : {}),
       };
     }
 
     case 'pivotPoints': {
-      const keys = sessionBuckets(bars, 'day', ctx.vwapTimeZone || 'UTC');
+      const anchor = ctx.interval === '1w' ? 'year' : ctx.interval === '1d' ? 'month' : 'day';
+      const keys = sessionBuckets(bars, anchor, ctx.vwapTimeZone || 'UTC');
       const p = nulls(n), r1 = nulls(n), s1 = nulls(n), r2 = nulls(n), s2 = nulls(n);
       const showSR2 = bool(inp.showSR2, true);
       let prevHi = -Infinity, prevLo = Infinity, prevCl = 0, hasPrev = false;
@@ -236,31 +391,35 @@ export function computeIndicator(
       const anchor = str(inp.anchor, 'day');
       const showBands = bool(inp.showBands, true);
       const mult = num(inp.mult, 1);
-      const keys = sessionBuckets(bars, anchor, ctx.vwapTimeZone || 'UTC');
+      const tz = resolveTimeZone(ctx.vwapTimeZone);
+      const keys = sessionBuckets(bars, anchor, tz);
       const vwap = nulls(n), upper = nulls(n), lower = nulls(n);
       let session = '';
-      let wp = 0, wp2 = 0, vol = 0;
+      let mean = 0, m2 = 0, vol = 0;
       let complete = true;
       for (let i = 0; i < n; i++) {
         if (keys[i] !== session) {
-          complete = session !== '' || (ctx.vwapTimeZone === 'UTC' && !ctx.stock ? bars[i].time % 86400 === 0 : true);
+          complete = session !== '' || (tz === 'UTC' && !ctx.stock ? isCryptoUtcBoundary(bars[i].time, anchor) : true);
           session = keys[i];
-          wp = 0; wp2 = 0; vol = 0;
+          mean = 0; m2 = 0; vol = 0;
         }
         const v = volumes[i];
         if (v === null) { complete = false; continue; }
         if (!complete) continue;
         const tp = (bars[i].high + bars[i].low + bars[i].close) / 3;
-        wp += tp * v;
-        wp2 += tp * tp * v;
-        vol += v;
-        if (vol > 0) {
-          const val = wp / vol;
-          const std = Math.sqrt(Math.max(0, wp2 / vol - val * val));
-          vwap[i] = val;
+        if (!Number.isFinite(tp)) { complete = false; continue; }
+        const nextVol = vol + v;
+        if (nextVol > 0) {
+          // Weighted Welford update preserves band variance precision at large asset prices.
+          const delta = tp - mean;
+          mean += (v / nextVol) * delta;
+          m2 += v * delta * (tp - mean);
+          vol = nextVol;
+          const std = Math.sqrt(Math.max(0, m2 / vol));
+          vwap[i] = mean;
           if (showBands) {
-            upper[i] = val + mult * std;
-            lower[i] = val - mult * std;
+            upper[i] = mean + mult * std;
+            lower[i] = mean - mult * std;
           }
         }
       }
@@ -360,9 +519,19 @@ export function computeIndicator(
 
     case 'hv': {
       const len = Math.max(2, Math.round(num(inp.length, 10)));
-      const logRet = closes.map((c, i) => (i > 0 && c > 0 && closes[i - 1] > 0 ? Math.log(c / closes[i - 1]) : null));
-      const std = rollingStd(logRet, len);
-      const annual = Math.sqrt(ctx.stock ? 252 : 365);
+      const logRet = closes.map((c, i) => (i > 0 && c > 0 && closes[i - 1] > 0 && Number.isFinite(c) && Number.isFinite(closes[i - 1])
+        ? Math.log(c / closes[i - 1]) : null));
+      const std = rollingStd(logRet, len, 1);
+      const barSec = seconds[ctx.interval];
+      const tz = resolveTimeZone(ctx.vwapTimeZone);
+      const hours = ctx.sessionHours && Number.isFinite(ctx.sessionHours) && ctx.sessionHours > 0
+        ? ctx.sessionHours : defaultSessionHours(tz);
+      const barsPerYear = ctx.interval === '1w'
+        ? 52
+        : ctx.interval === '1d'
+          ? (ctx.stock ? 252 : 365)
+          : (ctx.stock ? 252 * hours * 3600 : 365 * 86400) / barSec;
+      const annual = Math.sqrt(barsPerYear);
       return { plots: { value: std.map(v => (v !== null ? v * annual * 100 : null)) } };
     }
 
@@ -376,7 +545,12 @@ export function computeIndicator(
       for (let i = len - 1; i < n; i++) {
         if (hi[i] === null || lo[i] === null) continue;
         let sumTr = 0;
-        for (let j = i - len + 1; j <= i; j++) sumTr += tr[j];
+        let ok = true;
+        for (let j = i - len + 1; j <= i; j++) {
+          if (!Number.isFinite(tr[j])) { ok = false; break; }
+          sumTr += tr[j];
+        }
+        if (!ok) continue;
         const span = hi[i]! - lo[i]!;
         out[i] = span > 0 && sumTr > 0 ? (100 * Math.log10(sumTr / span)) / logLen : 50;
       }
@@ -483,7 +657,8 @@ export function computeIndicator(
     case 'adx': {
       const diLen = Math.max(1, Math.round(num(inp.diLength, 14)));
       const adxLen = Math.max(1, Math.round(num(inp.adxLength, 14)));
-      const tr = trueRange(bars);
+      const tr: (number | null)[] = trueRange(bars);
+      if (tr.length > 0) tr[0] = null;
       const pdm = nulls(n), mdm = nulls(n);
       for (let i = 1; i < n; i++) {
         const up = bars[i].high - bars[i - 1].high;
@@ -523,7 +698,11 @@ export function computeIndicator(
     case 'mom': {
       const len = Math.max(1, Math.round(num(inp.length, 10)));
       const s = extractSource(bars, src(inp.source));
-      return { plots: { value: s.map((v, i) => (i >= len ? v - s[i - len] : null)) } };
+      return {
+        plots: {
+          value: s.map((v, i) => (i >= len && Number.isFinite(v) && Number.isFinite(s[i - len]) ? v - s[i - len] : null)),
+        },
+      };
     }
 
     case 'roc': return { plots: { value: roc(extractSource(bars, src(inp.source)), num(inp.length, 9)) } };
@@ -631,7 +810,7 @@ export function computeIndicator(
       for (let i = len - 1; i < n; i++) {
         if (hi[i] === null || lo[i] === null) continue;
         const norm = hi[i]! > lo[i]! ? 2 * ((hl2[i] - lo[i]!) / (hi[i]! - lo[i]!) - 0.5) : 0;
-        val = Math.max(-0.999, Math.min(0.999, 0.66 * norm + 0.67 * val));
+        val = Math.max(-0.999, Math.min(0.999, 0.33 * norm + 0.67 * val));
         const cur = 0.5 * Math.log((1 + val) / (1 - val)) + 0.5 * prevFish;
         trigger[i] = i > len - 1 ? prevFish : null;
         fish[i] = cur;
@@ -662,7 +841,10 @@ export function computeIndicator(
     }
 
     case 'bop': {
-      const raw = bars.map(b => (b.high > b.low ? (b.close - b.open) / (b.high - b.low) : 0));
+      const raw = bars.map(b => {
+        if (!Number.isFinite(b.high) || !Number.isFinite(b.low) || !Number.isFinite(b.open) || !Number.isFinite(b.close)) return null;
+        return b.high > b.low ? (b.close - b.open) / (b.high - b.low) : 0;
+      });
       const smooth = Math.max(1, Math.round(num(inp.smooth, 1)));
       return { plots: { value: smooth > 1 ? sma(raw, smooth) : raw } };
     }
@@ -690,7 +872,9 @@ export function computeIndicator(
       const sLen = num(inp.shortLength, 5), lLen = num(inp.longLength, 20);
       const eM = ema(ema(mom, lLen), sLen), eA = ema(ema(absM, lLen), sLen);
       const val = eM.map((m, i) => (m !== null && eA[i] !== null && eA[i]! !== 0 ? m / eA[i]! : null));
-      return { plots: { value: val, signal: ema(val, num(inp.signalLength, 5)) } };
+      const sig = ema(val, num(inp.signalLength, 5));
+      const osc = val.map((v, i) => (v !== null && sig[i] !== null ? v - sig[i]! : null));
+      return { plots: { value: osc, smi: val, signal: sig } };
     }
 
     case 'rvi': {
@@ -716,21 +900,24 @@ export function computeIndicator(
     }
 
     case 'delta': {
-      const deltaArr = bars.map(b => (b.buyVolume != null && b.sellVolume != null ? b.buyVolume - b.sellVolume : null));
+      const deltaArr = bars.map(b => (
+        b.buyVolume != null && b.sellVolume != null && Number.isFinite(b.buyVolume) && Number.isFinite(b.sellVolume)
+          ? b.buyVolume - b.sellVolume : null
+      ));
       return { plots: { delta: deltaArr } };
     }
 
     case 'obv': {
       const obv = nulls(n);
       let acc = 0;
-      let valid = false;
+      let started = false;
       for (let i = 0; i < n; i++) {
         const v = volumes[i];
-        if (v === null) { valid = false; continue; }
-        if (!valid || i === 0) {
+        if (v === null) continue;
+        if (!started) {
           acc = 0;
-          valid = true;
-        } else {
+          started = true;
+        } else if (i > 0) {
           acc += Math.sign(bars[i].close - bars[i - 1].close) * v;
         }
         obv[i] = acc;
@@ -798,10 +985,9 @@ export function computeIndicator(
       const divisor = Math.max(1, num(inp.divisor, 10000));
       const emv = bars.map((b, i) => {
         const v = volumes[i];
-        if (i === 0 || v === null || v <= 0 || b.high === b.low) return null;
+        if (i === 0 || v === null || v <= 0) return null;
         const dm = ((b.high + b.low) / 2) - ((bars[i - 1].high + bars[i - 1].low) / 2);
-        const br = (v / divisor) / (b.high - b.low);
-        return br === 0 ? 0 : dm / br;
+        return dm * (b.high - b.low) * (divisor / v);
       });
       return { plots: { value: sma(emv, num(inp.length, 14)) } };
     }
@@ -811,16 +997,16 @@ export function computeIndicator(
       let prevTrend = 0;
       let cm = 0;
       for (let i = 1; i < n; i++) {
-        const v = volumes[i];
-        if (v === null) continue;
         const hlc = bars[i].high + bars[i].low + bars[i].close;
         const prevHlc = bars[i - 1].high + bars[i - 1].low + bars[i - 1].close;
         const dm = bars[i].high - bars[i].low;
         const prevDm = bars[i - 1].high - bars[i - 1].low;
-        const trend = hlc > prevHlc ? 1 : -1;
+        const trend = hlc > prevHlc ? 1 : hlc < prevHlc ? -1 : (prevTrend || 1);
         cm = trend === prevTrend ? cm + dm : prevDm + dm;
         prevTrend = trend;
-        vf[i] = cm !== 0 ? v * Math.abs(2 * (dm / cm - 1)) * trend * 100 : 0;
+        const v = volumes[i];
+        if (v === null) continue;
+        vf[i] = cm !== 0 ? v * Math.abs(2 * (dm / cm) - 1) * trend * 100 : 0;
       }
       const f = ema(vf, num(inp.fastLength, 34));
       const s = ema(vf, num(inp.slowLength, 55));
@@ -867,6 +1053,8 @@ type CacheEntry = {
   timeZone: string;
   interval: Interval;
   stock: boolean;
+  sessionHours: number | undefined;
+  futureSessions: readonly number[] | undefined;
   result: ComputedStudy;
 };
 
@@ -885,6 +1073,7 @@ export class StudyComputeCache {
 
     const out = new Map<string, ComputedStudy>();
     const timeZone = ctx.vwapTimeZone ?? '';
+    let cols: BarColumns | undefined;
     for (const instance of instances) {
       const inputsKey = JSON.stringify(instance.inputs);
       const cached = this.cache.get(instance.id);
@@ -895,12 +1084,15 @@ export class StudyComputeCache {
         cached.inputsKey === inputsKey &&
         cached.timeZone === timeZone &&
         cached.interval === ctx.interval &&
-        cached.stock === ctx.stock
+        cached.stock === ctx.stock &&
+        cached.sessionHours === ctx.sessionHours &&
+        cached.futureSessions === ctx.futureSessions
       ) {
         out.set(instance.id, cached.result);
         continue;
       }
-      const result = computeIndicator(bars, instance, ctx);
+      cols ??= extractBarColumns(bars);
+      const result = computeIndicator(bars, instance, ctx, cols);
       this.cache.set(instance.id, {
         bars,
         type: instance.type,
@@ -908,6 +1100,8 @@ export class StudyComputeCache {
         timeZone,
         interval: ctx.interval,
         stock: ctx.stock,
+        sessionHours: ctx.sessionHours,
+        futureSessions: ctx.futureSessions,
         result,
       });
       out.set(instance.id, result);

@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import sqlite3
 import time
 from collections import defaultdict
@@ -15,15 +16,19 @@ from contextlib import closing
 from datetime import UTC, datetime
 from operator import ge, gt, le, lt
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from crocodile.core.markets.calendar import CalendarQuality, calendar_for
 from crocodile.core.markets.errors import MarketError
 
-if __package__:
+if TYPE_CHECKING:
     from .market import ApiError, JsonObject, MarketData, _spot_pair
 else:
-    from market import ApiError, JsonObject, MarketData, _spot_pair
+    if __package__:
+        from .market import ApiError, JsonObject, MarketData, _spot_pair
+    else:
+        from market import ApiError, JsonObject, MarketData, _spot_pair
 
 log = logging.getLogger(__name__)
 MONITOR_SECONDS = 15
@@ -64,7 +69,7 @@ def _invalid(message: str) -> ApiError:
 
 
 def _finite(value: object) -> float | None:
-    if type(value) in (int, float):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         try:
             number = float(value)
         except OverflowError:
@@ -89,7 +94,19 @@ def parse_rule(body: object) -> JsonObject:
         raise _invalid("Geçerli bir sembol seç.")
     if mode == "live":
         _spot_pair(symbol)
-    elif mode not in ("lake", "stock"):
+    elif mode == "stock":
+        if TYPE_CHECKING:
+            from .stocks import BAR_SECONDS, _selection
+        elif __package__:
+            from .stocks import BAR_SECONDS, _selection
+        else:
+            from stocks import BAR_SECONDS, _selection
+        if not isinstance(interval, str) or interval not in BAR_SECONDS:
+            raise _invalid("Hisseler için desteklenen bir zaman aralığı seçin.")
+        _, _, known = _selection(symbol)
+        if known is not None and known.info.kind == "bond" and interval != "1d":
+            raise _invalid("Tahvil verileri için yalnızca günlük aralık desteklenir.")
+    elif mode != "lake":
         raise _invalid("Geçerli bir veri kaynağı seç.")
     if (
         not isinstance(interval, str)
@@ -266,6 +283,7 @@ class AlertStore:
     def delete(self, identifier: str) -> None:
         with closing(self._connect()) as connection, connection:
             connection.execute("DELETE FROM rules WHERE id = ?", (identifier,))
+            connection.execute("DELETE FROM events WHERE rule_id = ?", (identifier,))
 
     def import_legacy(self, entries: object) -> None:
         if not isinstance(entries, list) or len(entries) > MAX_RULES:
@@ -373,13 +391,29 @@ class AlertStore:
                         for bar_time, payload in events
                     ),
                 )
+                connection.execute(
+                    """
+                    DELETE FROM events
+                    WHERE sequence NOT IN (
+                        SELECT sequence FROM events ORDER BY sequence DESC LIMIT 1000
+                    )
+                    """
+                )
+
+
+_US_BARE_TICKER = re.compile(r"^[A-Z][A-Z0-9]{0,5}(?:[.-][A-Z])?$")
 
 
 def _lake_bounds(bar: JsonObject, page: JsonObject, interval: int) -> tuple[int, int]:
     start = bar["time"]
-    if interval == 86400 and page.get("kind") == "equity":
-        _, _, mic = page["symbol"].rpartition("@")
-        if not mic and page.get("currency") == "USD" and page["symbol"].isalpha():
+    if interval == 86400 and page.get("kind") in ("equity", "etf"):
+        _, sep, tail = page["symbol"].rpartition("@")
+        mic = tail if sep else ""
+        if (
+            not mic
+            and page.get("currency") == "USD"
+            and bool(_US_BARE_TICKER.fullmatch(page["symbol"].strip().upper()))
+        ):
             mic = "XNYS"
         if mic:
             try:
@@ -416,7 +450,7 @@ def evaluate(
         ]
     cursor = row["cursor"]
     prior = None if row["prior_match"] is None else bool(row["prior_match"])
-    events = []
+    events: list[tuple[int, JsonObject]] = []
     error = None
     if not closed:
         return cursor, prior, events, "Kaynakta kapanışı doğrulanabilen bar yok."
@@ -493,7 +527,8 @@ class AlertMonitor:
             page = await self.market.bars(symbol, interval, HISTORY, mode, None)
         except ApiError as error:
             for row, rule in rules:
-                self.store.checkpoint(
+                await asyncio.to_thread(
+                    self.store.checkpoint,
                     row,
                     rule,
                     now,
@@ -506,23 +541,38 @@ class AlertMonitor:
             return
         now = int(time.time())
         for row, rule in rules:
-            cursor, prior, events, error = evaluate(row, rule, page, now)
-            self.store.checkpoint(
-                row, rule, now, cursor, prior, error, page["source"] or row["last_source"], events
+            cursor, prior, events, eval_error = evaluate(row, rule, page, now)
+            await asyncio.to_thread(
+                self.store.checkpoint,
+                row,
+                rule,
+                now,
+                cursor,
+                prior,
+                eval_error,
+                page["source"] or row["last_source"],
+                events,
             )
 
     async def cycle(self) -> None:
         groups: dict[tuple[str, str, str], list[tuple[sqlite3.Row, JsonObject]]] = defaultdict(list)
-        for row in self.store.work():
+        rows = await asyncio.to_thread(self.store.work)
+        for row in rows:
             rule = self.store._wire(row)
             if rule["enabled"]:
                 definition = json.loads(row["definition"])
                 groups[(rule["mode"], rule["symbol"], rule["interval"])].append((row, definition))
         items = list(groups.items())
         for index in range(0, len(items), 4):
-            await asyncio.gather(
-                *(self._group(key, rules) for key, rules in items[index : index + 4])
+            results = await asyncio.gather(
+                *(self._group(key, rules) for key, rules in items[index : index + 4]),
+                return_exceptions=True,
             )
+            for (key, _), outcome in zip(items[index : index + 4], results, strict=True):
+                if isinstance(outcome, BaseException):
+                    if isinstance(outcome, asyncio.CancelledError):
+                        raise outcome
+                    log.warning("Alert group %s failed unexpectedly", key, exc_info=outcome)
         self.last_cycle = int(time.time())
 
     async def run(self) -> None:

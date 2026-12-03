@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Database, Upload } from 'lucide-react';
 import { shortSymbol, timestamp, useRequest } from './data';
 
@@ -31,6 +31,8 @@ export function Archive({ bistSymbol, onOpenBist }: { bistSymbol?: string; onOpe
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string>();
   const [importResult, setImportResult] = useState<BistImport>();
+  const uploadAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => { uploadAbort.current?.abort(); }, []);
   const channel = selected || catalog.data?.channels.find(item => item.available)?.id || '';
   const data = useRequest<ArchiveData>(channel ? `/api/archive?channel=${encodeURIComponent(channel)}` : null, 30000);
   const available = catalog.data?.channels.some(item => item.id === channel && item.available);
@@ -38,21 +40,30 @@ export function Archive({ bistSymbol, onOpenBist }: { bistSymbol?: string; onOpe
   async function importTradebook(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!tradebook || importing) return;
+    uploadAbort.current?.abort();
+    const controller = new AbortController();
+    uploadAbort.current = controller;
     setImporting(true);
     setImportError(undefined);
     setImportResult(undefined);
     try {
       const query = new URLSearchParams({ symbol: ticker.trim().toUpperCase(), filename: tradebook.name });
       const response = await fetch(`/api/volume-delta/import-bist?${query}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: tradebook,
+        method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: tradebook, signal: controller.signal,
       });
       const result = await response.json().catch(() => undefined);
+      if (controller.signal.aborted) return;
       if (!response.ok || !result) throw new Error(result?.error?.message ?? 'İşlem defteri içe aktarılamadı.');
       setImportResult(result as BistImport);
     } catch (error) {
-      setImportError(error instanceof Error ? error.message : 'İşlem defteri içe aktarılamadı.');
+      if (!controller.signal.aborted) {
+        setImportError(error instanceof Error ? error.message : 'İşlem defteri içe aktarılamadı.');
+      }
     } finally {
-      setImporting(false);
+      if (uploadAbort.current === controller) {
+        uploadAbort.current = null;
+        setImporting(false);
+      }
     }
   }
 
@@ -89,15 +100,25 @@ export function Archive({ bistSymbol, onOpenBist }: { bistSymbol?: string; onOpe
         </select>
       </label>
     </div>
-    {(catalog.error || data.error) && <div className="inline-error" role="alert">{catalog.error || data.error}</div>}
+    {(catalog.error || data.error) && <div className="inline-error" role="alert">
+      {catalog.error || data.error}{' '}
+      <button type="button" className="text-button" onClick={() => { if (catalog.error) catalog.retry(); if (data.error) data.retry(); }}>Tekrar dene</button>
+    </div>}
     {(catalog.loading || data.loading) && <div className="empty"><span className="spinner" /> Arşiv okunuyor…</div>}
     {!catalog.loading && !data.loading && !catalog.error && !data.error && !data.data?.rows.length &&
       <div className="empty">{available ? 'Bu sınıfta okunabilir kayıt yok.' : 'Bu arşivde seçilen sınıfa ait kayıt yok.'}</div>}
-    {data.data?.rows.map((row, index) =>
-      <details className="archive-record" key={index}>
-        <summary><strong>{typeof row.symbol === 'string' ? shortSymbol(row.symbol) : names[channel]}</strong>
-          <time>{timestamp(Number(row.local_ts ?? row.ts) / 1e9)}</time></summary>
-        <pre>{JSON.stringify(row, null, 2)}</pre>
-      </details>)}
+    {data.data?.rows.map((row, index) => {
+      const rowKey = `${channel}:${String(row.symbol ?? '')}:${String(row.local_ts ?? row.ts ?? index)}`;
+      return <ArchiveRecord key={rowKey} row={row} fallbackTitle={names[channel]} />;
+    })}
   </section>;
+}
+
+function ArchiveRecord({ row, fallbackTitle }: { row: Record<string, unknown>; fallbackTitle: string }) {
+  const [open, setOpen] = useState(false);
+  return <details className="archive-record" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary><strong>{typeof row.symbol === 'string' ? shortSymbol(row.symbol) : fallbackTitle}</strong>
+      <time>{timestamp(Number(row.local_ts ?? row.ts) / 1e9)}</time></summary>
+    {open && <pre>{JSON.stringify(row, null, 2)}</pre>}
+  </details>;
 }

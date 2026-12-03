@@ -1,11 +1,15 @@
 """Stock history and selected asset boards through Studio's provider adapters."""
 
+from __future__ import annotations
+
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from studio import stocks
 from studio.market import ApiError, ResponseCache
+from studio.overnight import OvernightBars
 
 from crocodile.equity.providers.base import TransientProviderError
 
@@ -27,7 +31,7 @@ def _chart(
     kind: str = "EQUITY",
     end: int | None = None,
     zone: str = "Europe/Istanbul",
-) -> dict:
+) -> dict[str, Any]:
     session = {"regular": {"end": end}} if end is not None else {}
     return {
         "chart": {
@@ -62,31 +66,35 @@ def _chart(
 
 
 class ChartProvider:
-    def __init__(self, payloads: dict) -> None:
+    def __init__(self, payloads: dict[str, Any]) -> None:
         self.payloads = payloads
-        self.calls = []
+        self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def fetch_chart(self, symbol, **kwargs):
+    async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
         self.calls.append((symbol, kwargs))
         result = self.payloads.get(symbol)
         if isinstance(result, Exception):
             raise result
         return (200, result) if result is not None else (404, None)
 
-    async def close(self):
+    async def close(self) -> None:
         pass
 
 
-def _market(monkeypatch, observed: int, payloads: dict):
+def _market(
+    monkeypatch: pytest.MonkeyPatch, observed: int, payloads: dict[str, Any]
+) -> tuple[Any, ChartProvider]:
     client = ChartProvider(payloads)
-    market = SimpleNamespace(cache=ResponseCache(), stock_chart=client)
+    market: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=client)
     monkeypatch.setattr(stocks, "now_ns", lambda: observed * SECOND)
     monkeypatch.setattr(stocks, "YahooChartClient", lambda: client)
     return market, client
 
 
 @pytest.mark.asyncio
-async def test_hourly_alias_delay_sort_order_paging_and_cache(monkeypatch):
+async def test_hourly_alias_delay_sort_order_paging_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     market, client = _market(
         monkeypatch,
         _at(20, 14, 20),
@@ -127,7 +135,7 @@ async def test_hourly_alias_delay_sort_order_paging_and_cache(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_daily_session_and_quote_unit(monkeypatch):
+async def test_daily_session_and_quote_unit(monkeypatch: pytest.MonkeyPatch) -> None:
     observed = _at(20, 16, 40)
     market, _ = _market(
         monkeypatch,
@@ -162,7 +170,9 @@ async def test_daily_session_and_quote_unit(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_daily_axis_dates_follow_exchange_holidays_without_adding_bars(monkeypatch):
+async def test_daily_axis_dates_follow_exchange_holidays_without_adding_bars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     payload = _chart("NVDA", "NMS", "USD", "1d", [_at(25, 14, 30)], [166], zone="America/New_York")
     market, _ = _market(monkeypatch, _at(26, 19), {"NVDA": payload})
 
@@ -178,8 +188,8 @@ async def test_daily_axis_dates_follow_exchange_holidays_without_adding_bars(mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interval", ["1h", "1d"])
 async def test_current_native_bar_is_separate_from_history_and_quote_snapshot(
-    monkeypatch, interval
-):
+    monkeypatch: pytest.MonkeyPatch, interval: str
+) -> None:
     regular_start, regular_end = _at(20, 14, 30), _at(20, 21)
     start = _at(20, 17, 30) if interval == "1h" else regular_start
     previous = _at(20, 16, 30) if interval == "1h" else _at(19, 14, 30)
@@ -243,15 +253,22 @@ async def test_current_native_bar_is_separate_from_history_and_quote_snapshot(
 
 
 @pytest.mark.asyncio
-async def test_extended_us_history_and_half_day_boundary_preserve_source(monkeypatch):
+async def test_extended_us_history_and_half_day_boundary_preserve_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pre_start, opened = _at(27, 9), _at(27, 14, 30)
     close, post_end = _at(27, 18), _at(27, 22)
     overnight = _at(27, 8)
     pre_bar, last_regular = _at(27, 14), _at(27, 17, 30)
     quote_time = close - 1
     payload = _chart(
-        "NVDA", "NMS", "USD", "60m", [pre_bar, opened, last_regular, close, quote_time],
-        [101, 102, 103, 104, 105], zone="America/New_York",
+        "NVDA",
+        "NMS",
+        "USD",
+        "60m",
+        [pre_bar, opened, last_regular, close, quote_time],
+        [101, 102, 103, 104, 105],
+        zone="America/New_York",
     )
     result = payload["chart"]["result"][0]
     periods = {
@@ -267,13 +284,24 @@ async def test_extended_us_history_and_half_day_boundary_preserve_source(monkeyp
     result["indicators"]["quote"][0]["volume"] = [0, 25, 12, 0, 0]
     market, client = _market(monkeypatch, close + 5 * 60, {"NVDA": payload})
     market.session = object()
-    requests = []
+    requests: list[tuple[object, str, str, int, int]] = []
 
-    async def fake_overnight(session, symbol, interval, start, end):
+    async def fake_overnight(
+        session: object, symbol: str, interval: str, start: int, end: int
+    ) -> OvernightBars:
         requests.append((session, symbol, interval, start, end))
-        bar = dict(time=overnight, session="overnight", source="alpaca_boats", closed=True,
-                   open=100, high=100, low=100, close=100, volume=20)
-        return stocks.OvernightBars([bar], "available", 900)
+        bar = dict(
+            time=overnight,
+            session="overnight",
+            source="alpaca_boats",
+            closed=True,
+            open=100,
+            high=100,
+            low=100,
+            close=100,
+            volume=20,
+        )
+        return OvernightBars([bar], "available", 900)
 
     monkeypatch.setattr(stocks, "overnight_bars", fake_overnight)
     page = await stocks.stock_bars(market, "NVDA", "1h", 10, None, include_open=True, extended=True)
@@ -286,7 +314,10 @@ async def test_extended_us_history_and_half_day_boundary_preserve_source(monkeyp
     }
     assert page["feed"]["id"] == "yahoo_chart:extended"
     assert [(bar["time"], bar["session"]) for bar in page["bars"]] == [
-        (overnight, "overnight"), (pre_bar, "pre"), (opened, "regular"), (last_regular, "regular"),
+        (overnight, "overnight"),
+        (pre_bar, "pre"),
+        (opened, "regular"),
+        (last_regular, "regular"),
     ]
     assert page["bars"][0]["source"] == "alpaca_boats"
     assert page["bars"][1]["volume"] is None
@@ -303,7 +334,9 @@ async def test_extended_us_history_and_half_day_boundary_preserve_source(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_delayed_native_bar_is_replaced_by_closed_bar_after_delayed_end(monkeypatch):
+async def test_delayed_native_bar_is_replaced_by_closed_bar_after_delayed_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     start, stamp = _at(20, 13, 30), _at(20, 14, 25)
     payload = _chart(
         "THYAO.IS",
@@ -331,7 +364,9 @@ async def test_delayed_native_bar_is_replaced_by_closed_bar_after_delayed_end(mo
 
 
 @pytest.mark.asyncio
-async def test_flat_current_quote_at_bucket_boundary_does_not_create_a_candle(monkeypatch):
+async def test_flat_current_quote_at_bucket_boundary_does_not_create_a_candle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     stamp = _at(20, 17, 30)
     payload = _chart(
         "NVDA",
@@ -354,7 +389,9 @@ async def test_flat_current_quote_at_bucket_boundary_does_not_create_a_candle(mo
 
 
 @pytest.mark.asyncio
-async def test_daily_fx_aggregate_may_be_timestamped_at_quote_time(monkeypatch):
+async def test_daily_fx_aggregate_may_be_timestamped_at_quote_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     stamp = _at(20, 18, 6)
     payload = _chart(
         "EURUSD=X",
@@ -387,7 +424,9 @@ async def test_daily_fx_aggregate_may_be_timestamped_at_quote_time(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stock_quote_uses_timestamped_last_price_independently_of_candles(monkeypatch):
+async def test_stock_quote_uses_timestamped_last_price_independently_of_candles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     observed = _at(20, 14, 20)
     payload = _chart("THYAO.IS", "IST", "TRY", "1d", [_at(19, 0)], [307.0])
     meta = payload["chart"]["result"][0]["meta"]
@@ -429,8 +468,16 @@ async def test_stock_quote_uses_timestamped_last_price_independently_of_candles(
     ],
 )
 async def test_stock_quote_normalizes_minor_units_and_handles_daily_only_assets(
-    monkeypatch, symbol, raw, exchange, kind, unit, value, price, currency
-):
+    monkeypatch: pytest.MonkeyPatch,
+    symbol: str,
+    raw: str,
+    exchange: str,
+    kind: str,
+    unit: str,
+    value: float,
+    price: float,
+    currency: str | None,
+) -> None:
     observed = _at(20, 14, 20)
     payload = _chart(raw, exchange, unit, "1d", [], [], kind=kind)
     payload["chart"]["result"][0]["meta"].update(
@@ -456,7 +503,9 @@ async def test_stock_quote_normalizes_minor_units_and_handles_daily_only_assets(
         ({"currency": "unknown"}, 502, "invalid_upstream"),
     ],
 )
-async def test_stock_quote_rejects_invalid_provider_fields(monkeypatch, fields, status, code):
+async def test_stock_quote_rejects_invalid_provider_fields(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any], status: int, code: str
+) -> None:
     observed = _at(20, 14, 20)
     payload = _chart("NVDA", "NMS", "USD", "1d", [], [])
     meta = payload["chart"]["result"][0]["meta"]
@@ -469,7 +518,9 @@ async def test_stock_quote_rejects_invalid_provider_fields(monkeypatch, fields, 
 
 
 @pytest.mark.asyncio
-async def test_exact_discovery_returns_only_evidenced_listings(monkeypatch):
+async def test_exact_discovery_returns_only_evidenced_listings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     market, client = _market(
         monkeypatch,
         _at(20, 14),
@@ -484,7 +535,7 @@ async def test_exact_discovery_returns_only_evidenced_listings(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_is_an_api_error(monkeypatch):
+async def test_rate_limit_is_an_api_error(monkeypatch: pytest.MonkeyPatch) -> None:
     market, _ = _market(
         monkeypatch,
         _at(20, 14),
@@ -500,7 +551,9 @@ async def test_rate_limit_is_an_api_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_bond_board_reports_yield_and_percentage_point_change(monkeypatch):
+async def test_bond_board_reports_yield_and_percentage_point_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     market, _ = _market(
         monkeypatch,
         _at(20, 22),
@@ -530,8 +583,10 @@ async def test_bond_board_reports_yield_and_percentage_point_change(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_options_board_uses_provider_mark_unit_and_omits_contract_chart(monkeypatch):
-    market = SimpleNamespace(cache=ResponseCache())
+async def test_options_board_uses_provider_mark_unit_and_omits_contract_chart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    market = cast(Any, SimpleNamespace(cache=ResponseCache()))
     record = SimpleNamespace(
         symbol="BTC-21NOV26-70000-C",
         strike=70_000,
@@ -544,7 +599,7 @@ async def test_options_board_uses_provider_mark_unit_and_omits_contract_chart(mo
     )
 
     class ChainProvider:
-        async def deribit(self, base):
+        async def deribit(self, base: str) -> Any:
             assert base == "BTC"
             return SimpleNamespace(
                 captured_ns=_at(20, 14) * SECOND,
@@ -556,7 +611,7 @@ async def test_options_board_uses_provider_mark_unit_and_omits_contract_chart(mo
                 contracts=(SimpleNamespace(record=record),),
             )
 
-        async def close(self):
+        async def close(self) -> None:
             pass
 
     monkeypatch.setattr(stocks, "PublishedChains", ChainProvider)
@@ -569,7 +624,9 @@ async def test_options_board_uses_provider_mark_unit_and_omits_contract_chart(mo
 
 
 @pytest.mark.asyncio
-async def test_closed_intraday_final_bar_reconciles_with_official_regular_close(monkeypatch):
+async def test_closed_intraday_final_bar_reconciles_with_official_regular_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     reg_start, reg_end = _at(20, 14, 30), _at(20, 21)
     payload = _chart(
         "NVDA",
@@ -586,13 +643,17 @@ async def test_closed_intraday_final_bar_reconciles_with_official_regular_close(
     meta.update(regularMarketTime=reg_end, regularMarketPrice=150.49)
     market, _ = _market(monkeypatch, reg_end + 3600, {"NVDA": payload})
 
-    regular = await stocks.stock_bars(market, "NVDA", "1h", 10, None, include_open=True, extended=False)
+    regular = await stocks.stock_bars(
+        market, "NVDA", "1h", 10, None, include_open=True, extended=False
+    )
     assert "openBar" not in regular
     assert regular["bars"][-1]["close"] == pytest.approx(150.49)
     assert regular["bars"][-1]["high"] == pytest.approx(150.49)
 
     market.session = None
-    extended = await stocks.stock_bars(market, "NVDA", "1h", 10, None, include_open=True, extended=True)
+    extended = await stocks.stock_bars(
+        market, "NVDA", "1h", 10, None, include_open=True, extended=True
+    )
     assert extended["bars"][-1]["close"] == pytest.approx(149.6)
 
     daily_payload = _chart(
@@ -609,12 +670,16 @@ async def test_closed_intraday_final_bar_reconciles_with_official_regular_close(
     daily_meta["currentTradingPeriod"]["regular"] = {"start": reg_start, "end": reg_end}
     daily_meta.update(regularMarketTime=reg_end, regularMarketPrice=150.49)
     daily_market, _ = _market(monkeypatch, reg_end + 3600, {"NVDA": daily_payload})
-    daily = await stocks.stock_bars(daily_market, "NVDA", "1d", 10, None, include_open=True, extended=False)
+    daily = await stocks.stock_bars(
+        daily_market, "NVDA", "1d", 10, None, include_open=True, extended=False
+    )
     assert daily["bars"][-1]["close"] == 150.49
 
 
 @pytest.mark.asyncio
-async def test_stock_depth_scales_london_pence_and_handles_closed_fallback(monkeypatch):
+async def test_stock_depth_scales_london_pence_and_handles_closed_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from crocodile.equity.universal.live.model import LiveLevel, LiveListing, LiveSnapshot
 
     class FakeLiveFeed:
@@ -675,7 +740,9 @@ async def test_stock_depth_scales_london_pence_and_handles_closed_fallback(monke
 
 
 @pytest.mark.asyncio
-async def test_stock_orderflow_uses_tick_rule_minute_prints_and_hk_code_normalization(monkeypatch):
+async def test_stock_orderflow_uses_tick_rule_minute_prints_and_hk_code_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     listing = stocks._listing("700@XHKG")
     assert listing is not None
     assert listing.yahoo_symbol == "0700.HK"
@@ -699,7 +766,9 @@ async def test_stock_orderflow_uses_tick_rule_minute_prints_and_hk_code_normaliz
 
 
 @pytest.mark.asyncio
-async def test_rolled_over_next_day_session_reconciles_prior_close_across_intervals(monkeypatch):
+async def test_rolled_over_next_day_session_reconciles_prior_close_across_intervals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fri_open = _at(27, 14, 30)
     fri_close = _at(27, 18, 0)
     mon_open = int(datetime(2026, 11, 30, 14, 30, tzinfo=UTC).timestamp())
@@ -749,17 +818,21 @@ async def test_rolled_over_next_day_session_reconciles_prior_close_across_interv
     daily_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
 
     class IntervalChartProvider(ChartProvider):
-        async def fetch_chart(self, symbol, **kwargs):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
             self.calls.append((symbol, kwargs))
             return 200, self.payloads[kwargs["interval"]]
 
-    client = IntervalChartProvider({"1h": hourly_payload, "1m": minute_payload, "1d": daily_payload})
-    market = SimpleNamespace(cache=ResponseCache(), stock_chart=client)
+    client = IntervalChartProvider(
+        {"1h": hourly_payload, "1m": minute_payload, "1d": daily_payload}
+    )
+    market: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=client)
     monkeypatch.setattr(stocks, "now_ns", lambda: mon_morning * SECOND)
     monkeypatch.setattr(stocks, "YahooChartClient", lambda: client)
 
     for iv in ("1h", "1m", "1d"):
-        page = await stocks.stock_bars(market, "NVDA", iv, 10, None, include_open=True, extended=False)
+        page = await stocks.stock_bars(
+            market, "NVDA", iv, 10, None, include_open=True, extended=False
+        )
         assert "openBar" not in page
         assert page["bars"][-1]["close"] == 150.49
 
@@ -785,7 +858,9 @@ async def test_rolled_over_next_day_session_reconciles_prior_close_across_interv
 
 
 @pytest.mark.asyncio
-async def test_daily_extended_matches_intraday_premarket_and_postmarket(monkeypatch):
+async def test_daily_extended_matches_intraday_premarket_and_postmarket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fri_open = _at(27, 14, 30)
     fri_close = _at(27, 18, 0)
     fri_post_end = _at(27, 22, 0)
@@ -827,19 +902,28 @@ async def test_daily_extended_matches_intraday_premarket_and_postmarket(monkeypa
         "post": {"start": mon_close, "end": mon_post_end},
     }
     pre_meta["tradingPeriods"] = {
-        "pre": [[{"start": _at(27, 9, 0), "end": fri_open}], [{"start": mon_pre_start, "end": mon_open}]],
-        "regular": [[{"start": fri_open, "end": fri_close}], [{"start": mon_open, "end": mon_close}]],
-        "post": [[{"start": fri_close, "end": fri_post_end}], [{"start": mon_close, "end": mon_post_end}]],
+        "pre": [
+            [{"start": _at(27, 9, 0), "end": fri_open}],
+            [{"start": mon_pre_start, "end": mon_open}],
+        ],
+        "regular": [
+            [{"start": fri_open, "end": fri_close}],
+            [{"start": mon_open, "end": mon_close}],
+        ],
+        "post": [
+            [{"start": fri_close, "end": fri_post_end}],
+            [{"start": mon_close, "end": mon_post_end}],
+        ],
     }
     pre_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
 
     class ExtProvider(ChartProvider):
-        async def fetch_chart(self, symbol, **kwargs):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
             self.calls.append((symbol, kwargs))
             return 200, self.payloads[kwargs["interval"]]
 
     pre_client = ExtProvider({"1d": daily_payload, "1m": pre_1m})
-    pre_market = SimpleNamespace(cache=ResponseCache(), stock_chart=pre_client, session=None)
+    pre_market: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=pre_client, session=None)
     monkeypatch.setattr(stocks, "now_ns", lambda: pre_observed * SECOND)
     monkeypatch.setattr(stocks, "YahooChartClient", lambda: pre_client)
 
@@ -882,7 +966,7 @@ async def test_daily_extended_matches_intraday_premarket_and_postmarket(monkeypa
     post_meta.update(regularMarketTime=fri_close, regularMarketPrice=150.49)
 
     post_client = ExtProvider({"1d": daily_payload, "1m": post_1m})
-    post_market = SimpleNamespace(cache=ResponseCache(), stock_chart=post_client, session=None)
+    post_market: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=post_client, session=None)
     monkeypatch.setattr(stocks, "now_ns", lambda: post_observed * SECOND)
     monkeypatch.setattr(stocks, "YahooChartClient", lambda: post_client)
 
@@ -892,3 +976,236 @@ async def test_daily_extended_matches_intraday_premarket_and_postmarket(monkeypa
     assert "openBar" not in daily_post_ext
     assert daily_post_ext["bars"][-1]["session"] == "post"
     assert daily_post_ext["bars"][-1]["close"] == 149.80
+
+
+@pytest.mark.asyncio
+async def test_warmup_extended_daily_quote_depth_fallback_options_nan_and_search_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Extended daily still populates sma50/ema20 from preserved warmup bars
+    days = [_at(1, 14, 30) + i * 86400 for i in range(60)]
+    prices = [100.0 + i for i in range(60)]
+    daily_payload = _chart(
+        "NVDA", "NMS", "USD", "1d", days, prices, end=days[-1] + 23400, zone="America/New_York"
+    )
+    one_min_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1m",
+        [days[-1] + 23340],
+        [160.0],
+        end=days[-1] + 23400,
+        zone="America/New_York",
+    )
+
+    class BothProvider(ChartProvider):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
+            self.calls.append((symbol, kwargs))
+            return 200, self.payloads[kwargs["interval"]]
+
+    both = BothProvider({"1d": daily_payload, "1m": one_min_payload})
+    m_ext: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=both, session=None)
+    monkeypatch.setattr(stocks, "now_ns", lambda: (days[-1] + 30000) * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: both)
+    res_ext = await stocks.stock_bars(
+        m_ext, "NVDA", "1d", 10, None, include_open=True, extended=True
+    )
+    assert res_ext["bars"][-1]["sma50"] is not None
+    assert res_ext["bars"][0]["ema20"] is not None
+
+    # 2. stock_depth fallback derives prevClose from change (not equal to last)
+    from crocodile.equity.universal.live.model import LiveListing
+
+    q_payload = _chart("THYAO.IS", "IST", "TRY", "1d", [days[-2], days[-1]], [300.0, 315.0])
+    q_payload["chart"]["result"][0]["meta"].update(
+        regularMarketPrice=315.0,
+        regularMarketTime=days[-1],
+        regularMarketChangePercent=5.0,
+    )
+    m_depth, _ = _market(monkeypatch, days[-1] + 1000, {"THYAO.IS": q_payload})
+
+    class EmptyLiveFeed:
+        async def identify(self, listing: LiveListing) -> LiveListing:
+            return listing
+
+        async def poll(self, listing: LiveListing) -> Any:
+            return None
+
+    m_depth.live_feed = EmptyLiveFeed()
+    depth_fb = await stocks.stock_depth(m_depth, "THYAO@XIST")
+    assert depth_fb["last"] == pytest.approx(315.0)
+    assert depth_fb["prevClose"] == pytest.approx(300.0)
+    assert depth_fb["prevClose"] != depth_fb["last"]
+
+    # 3. stock_orderflow falls back to daily range_profile if 1m is unavailable
+    of_payload = _chart(
+        "EURUSD=X",
+        "CCY",
+        "USD",
+        "1d",
+        [days[-2], days[-1]],
+        [1.08, 1.09],
+        kind="CURRENCY",
+        end=days[-1] + 23400,
+        zone="UTC",
+    )
+    of_payload["chart"]["result"][0]["indicators"]["quote"][0].update(
+        high=[1.09, 1.10], low=[1.07, 1.08], volume=[100, 200]
+    )
+
+    class DailyOnlyProvider(ChartProvider):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
+            if kwargs.get("interval") == "1m":
+                raise TransientProviderError("1m unavailable")
+            return 200, of_payload
+
+    d_client = DailyOnlyProvider({})
+    m_of: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=d_client)
+    monkeypatch.setattr(stocks, "now_ns", lambda: (days[-1] + 30000) * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: d_client)
+    of_res = await stocks.stock_orderflow(m_of, "EURUSD=X")
+    assert len(of_res["rangeProfile"]) > 0
+
+    # 4. asset_board("stocks") filters None rows cleanly on upstream error
+    class PartialBoardProvider(ChartProvider):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
+            if symbol == "NVDA":
+                return 200, daily_payload
+            raise TransientProviderError("missing")
+
+    p_client = PartialBoardProvider({})
+    m_board: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=p_client)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: p_client)
+    eq_board = await stocks.asset_board(m_board, "stock")
+    assert any(r["chartSymbol"] == "NVDA" for r in eq_board["rows"])
+
+    # 5. stock_symbols outer wait_for TimeoutError raises 504 and never poisons cache
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    m_timeout: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=PartialBoardProvider({}))
+    with monkeypatch.context() as mp:
+        mp.setattr(asyncio, "wait_for", AsyncMock(side_effect=TimeoutError))
+        with pytest.raises(ApiError) as err504:
+            await stocks.stock_symbols(m_timeout, "NVDAX")
+    assert err504.value.status == 504
+    assert ("stock-symbols", "NVDAX") not in m_timeout.cache._values
+
+    # 6. _merge_extended_daily merges into an existing openBar (regular + post)
+    nvda_listing = stocks._selection("NVDA")[1]
+    assert nvda_listing is not None
+    merged = stocks._merge_extended_daily(
+        {
+            "bars": [{"time": days[-2], "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0}],
+            "openBar": {
+                "time": days[-1],
+                "open": 101.0,
+                "high": 103.0,
+                "low": 100.0,
+                "close": 102.0,
+                "volume": 50.0,
+            },
+        },
+        {
+            "bars": [
+                {
+                    "time": days[-1] + 23500,
+                    "session": "post",
+                    "open": 102.0,
+                    "high": 105.0,
+                    "low": 101.0,
+                    "close": 104.5,
+                    "volume": 75.0,
+                    "sampledAt": days[-1] + 23560,
+                }
+            ]
+        },
+        nvda_listing,
+        10,
+    )
+    assert merged["openBar"]["session"] == "post"
+    assert merged["openBar"]["high"] == 105.0
+    assert merged["openBar"]["close"] == 104.5
+    assert merged["openBar"]["volume"] == 75.0
+
+    # 7. Additional edge branches: invalid board, invalid interval, weekly bars, etf board
+    with pytest.raises(ApiError) as bad_board:
+        await stocks.asset_board(m_board, "bad_asset")
+    assert bad_board.value.code == "invalid_asset"
+
+    with pytest.raises(ApiError) as bad_iv:
+        await stocks.stock_bars(m_board, "NVDA", "4h", 5, None)
+    assert bad_iv.value.code == "invalid_interval"
+
+    w_market, _ = _market(monkeypatch, _at(15, 20, 0), {"NVDA": daily_payload})
+    with pytest.raises(ApiError) as bad_wk:
+        await stocks.stock_bars(w_market, "NVDA", "1w", 5, None)
+    assert bad_wk.value.code == "invalid_interval"
+
+    spy_client = ChartProvider(
+        {
+            "QQQ": _chart(
+                "QQQ",
+                "NMS",
+                "USD",
+                "1d",
+                days[-2:],
+                [500.0, 505.0],
+                kind="ETF",
+                end=days[-1] + 23400,
+                zone="America/New_York",
+            ),
+            "^GSPC": _chart(
+                "^GSPC",
+                "SNP",
+                "USD",
+                "1d",
+                days[-2:],
+                [5900.0, 5950.0],
+                kind="INDEX",
+                end=days[-1] + 23400,
+                zone="America/New_York",
+            ),
+        }
+    )
+    m_etf: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=spy_client)
+    monkeypatch.setattr(stocks, "now_ns", lambda: (days[-1] + 90_000) * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: spy_client)
+    etf_board = await stocks.asset_board(m_etf, "etf")
+    assert etf_board["rows"][0]["kind"] == "etf"
+    idx_board = await stocks.asset_board(m_etf, "index")
+    assert len(idx_board["rows"]) >= 1
+
+    # 4. _options_board skips non-finite mark_price/strike/bid/ask
+    bad_rec = SimpleNamespace(
+        symbol="BTC-21NOV26-70000-C",
+        strike=float("nan"),
+        expiry=_at(21, 0) * SECOND,
+        source_ts=_at(20, 14) * SECOND,
+        mark_price=0.02,
+        bid_px=0.01,
+        ask_px=0.03,
+        opt_type=SimpleNamespace(value="call"),
+    )
+
+    class BadChainProvider:
+        async def deribit(self, base: str) -> Any:
+            return SimpleNamespace(
+                captured_ns=_at(20, 14) * SECOND,
+                underlying_price=69_999,
+                underlying=base,
+                source="deribit",
+                delay_s=0,
+                premium_unit="BTC",
+                contracts=(SimpleNamespace(record=bad_rec),),
+            )
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(stocks, "PublishedChains", BadChainProvider)
+    opt_board = await stocks.asset_board(
+        cast(Any, SimpleNamespace(cache=ResponseCache())), "options"
+    )
+    assert opt_board["rows"] == []

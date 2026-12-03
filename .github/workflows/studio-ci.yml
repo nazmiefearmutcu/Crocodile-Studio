@@ -1,0 +1,80 @@
+name: Crocodile Studio CI
+
+on:
+  push:
+    branches: [main, feat/crocodile-studio]
+  pull_request:
+    branches: [main, feat/crocodile-studio]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  studio-backend:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv lock --check
+      - run: uv sync --frozen --group dev
+      - run: uv run ruff check studio/
+      - run: uv run ruff format --check studio/
+      - run: uv run mypy studio/
+      - run: uv run pytest studio/tests studio/tools/test_package_release.py --cov=studio --cov-report=term-missing:skip-covered --cov-fail-under=90 --timeout=30 -W default
+      - run: uv run coverage report --include="studio/*.py" --omit="studio/tests/*,studio/tools/*" --fail-under=90
+
+  studio-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx tsc -p tsconfig.test.json --noEmit
+      - run: npm test
+      - run: npm run build
+      - run: |
+          node -e "import { readdirSync, statSync } from 'node:fs'; import { join } from 'node:path'; const entries = readdirSync('dist/assets').filter(f => /^index-.*\.js$/.test(f)); if (!entries.length) throw new Error('Missing index chunk'); const size = statSync(join('dist/assets', entries[0])).size; console.log(entries[0], size, 'bytes'); if (size > 245760) throw new Error('Entry bundle exceeds 240 kB budget: ' + size);"
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:coherence
+
+  studio-package-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - run: uv sync --frozen --no-dev
+      - working-directory: studio
+        run: |
+          npm ci
+          npm run build
+      - shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "studio-smoke.zip"
+          uv run --no-dev python studio/tools/package_release.py --output $tmp
+          uv run --no-dev python studio/tools/package_release.py --verify $tmp
+          uv run --no-dev python studio/tools/smoke_release.py $tmp

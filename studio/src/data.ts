@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { chartSnapshot, rememberChart, restoreChart, sharedChartRequest } from './chart-cache';
 import { sameFeed, type FeedIdentity } from './feed-identity';
+import { SHARED_STORAGE_KEYS, validateStored } from './storage-validators';
 
 export type Mode = 'live' | 'stock' | 'lake';
 export const intervals = ['1s', '1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'] as const;
@@ -58,8 +59,6 @@ export type Depth = {
 };
 export type Health = { engine: string; version: string; lake: boolean; equityLive?: 'iex' | 'sip' | null; stockStream?: 'yahoo' | null };
 export type ChartType = 'candles' | 'bars' | 'line' | 'area' | 'heikin';
-export type Study = 'volume' | 'ema' | 'ema50' | 'ema200' | 'sma' | 'sma200' | 'supertrend'
-  | 'bb' | 'rsi' | 'macd' | 'delta' | 'stoch' | 'stochRsi' | 'atr' | 'adx' | 'cci' | 'mfi' | 'willr' | 'obv' | 'vwap';
 export type DrawingTool = 'price' | 'trend' | 'fib' | 'ray' | 'extended' | 'priceRay' | 'vertical' | 'rect' | 'label' | 'measure' | 'risk' | 'channel'
   | 'arrow' | 'ellipse' | 'fibExtension' | 'fork' | 'fibTime' | 'crossLine' | 'doubleArrow' | 'triangle' | 'priceRange' | 'dateRange'
   | 'longPosition' | 'shortPosition' | 'fibChannel' | 'fibFan' | 'gannBox' | 'abcd' | 'xabcd' | 'cycleLines' | 'callout';
@@ -130,6 +129,10 @@ export function price(value?: number | null) {
   return (Math.abs(value) < 1 ? precise : prices).format(value);
 }
 
+export function ratio(value?: number | null) {
+  return value == null || !Number.isFinite(value) ? '—' : prices.format(value);
+}
+
 export function livePrice(value?: number | null) {
   if (value == null || !Number.isFinite(value)) return '—';
   return (Math.abs(value) < 1 ? precise : quotePrice).format(value);
@@ -145,7 +148,8 @@ export function percent(value?: number | null) {
 }
 
 export function timestamp(value?: number | null, short = false) {
-  return value ? (short ? clock : fullTime).format(value * 1000) : '—';
+  if (value == null || !Number.isFinite(value) || value === 0 || Math.abs(value) > 8.64e12) return '—';
+  return (short ? clock : fullTime).format(value * 1000);
 }
 
 export function tone(value?: number | null) {
@@ -158,14 +162,25 @@ export function shortSymbol(symbol: string, label?: string) {
   return symbol.startsWith('binance:') ? short.replace(/USDT$/, '/USDT') : short.replace(/(=F|=X|\.(IS|L|T|DE))$/, '');
 }
 
-async function json<T>(url: string, signal?: AbortSignal): Promise<T> {
+async function fetchJsonText<T>(url: string, signal?: AbortSignal): Promise<{ data: T; raw: string }> {
   const response = await fetch(url, { signal });
-  const body = await response.json().catch(() => null);
+  const raw = await response.text();
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = raw ? JSON.parse(raw) as Record<string, unknown> : null;
+  } catch {
+    body = null;
+  }
   if (!response.ok) {
-    const details = body?.error?.message ?? body?.message ?? body?.detail ?? body?.error;
+    const errObj = body?.error && typeof body.error === 'object' ? (body.error as Record<string, unknown>) : undefined;
+    const details = errObj?.message ?? body?.message ?? body?.detail ?? body?.error;
     throw new Error(typeof details === 'string' ? details : 'Veri isteği tamamlanamadı.');
   }
-  return body as T;
+  return { data: body as T, raw };
+}
+
+async function json<T>(url: string, signal?: AbortSignal): Promise<T> {
+  return (await fetchJsonText<T>(url, signal)).data;
 }
 
 export function barsUrl(mode: Mode, symbol: string, interval: Interval, before?: number, limit = 650, includeOpen = false, extended = false) {
@@ -180,15 +195,45 @@ export function useStored<T>(key: string, initial: T) {
   const [value, setValue] = useState<T>(() => {
     try {
       const saved = localStorage.getItem(`crocodile.studio.v1.${key}`);
-      return saved ? JSON.parse(saved) as T : initial;
+      if (!saved) return initial;
+      return validateStored(key, JSON.parse(saved), initial);
     } catch {
       return initial;
     }
   });
+  const valueRef = useRef(value);
+  valueRef.current = value;
+
   useEffect(() => {
-    try { localStorage.setItem(`crocodile.studio.v1.${key}`, JSON.stringify(value)); }
-    catch { /* The workspace still works for this session. */ }
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(value);
+      localStorage.setItem(`crocodile.studio.v1.${key}`, serialized);
+    } catch {
+      return;
+    }
+    if (SHARED_STORAGE_KEYS.has(key) && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('crocodile-storage', { detail: { key, serialized } }));
+    }
   }, [key, value]);
+
+  useEffect(() => {
+    if (!SHARED_STORAGE_KEYS.has(key) || typeof window === 'undefined') return;
+    function onSync(event: Event) {
+      const detail = (event as CustomEvent<{ key: string; serialized: string }>).detail;
+      if (!detail || detail.key !== key) return;
+      try {
+        if (JSON.stringify(valueRef.current) === detail.serialized) return;
+        const parsed = validateStored(key, JSON.parse(detail.serialized), initial);
+        setValue(parsed);
+      } catch {
+        // Ignore invalid sync payload
+      }
+    }
+    window.addEventListener('crocodile-storage', onSync);
+    return () => window.removeEventListener('crocodile-storage', onSync);
+  }, [key]);
+
   return [value, setValue] as const;
 }
 
@@ -196,24 +241,52 @@ export function useRequest<T>(url: string | null, refreshMs = 0, keepPrevious = 
   const [state, setState] = useState<{ url: string; data?: T; error?: string }>();
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (!url) return;
+    if (!url) {
+      setState(undefined);
+      return;
+    }
     const controller = new AbortController();
     let timer: number | undefined;
+    let running = false;
+    let lastRaw: string | undefined;
+    function schedule() {
+      if (!refreshMs || controller.signal.aborted || document.hidden) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => { void run(); }, refreshMs);
+    }
     async function run() {
+      if (running || controller.signal.aborted) return;
+      running = true;
       try {
-        const data = await json<T>(url!, controller.signal);
-        if (!controller.signal.aborted) setState({ url: url!, data });
+        const { data, raw } = await fetchJsonText<T>(url!, controller.signal);
+        if (!controller.signal.aborted) {
+          const same = lastRaw === raw;
+          lastRaw = raw;
+          setState(previous => (same && previous?.url === url && !previous.error ? previous : { url: url!, data }));
+        }
       } catch (error) {
         if (!controller.signal.aborted) {
           const message = error instanceof Error ? error.message : 'Bağlantı kesildi.';
           setState(previous => ({ url: url!, data: previous?.url === url || keepPrevious ? previous?.data : undefined, error: message }));
         }
       } finally {
-        if (refreshMs && !controller.signal.aborted) timer = window.setTimeout(run, refreshMs);
+        running = false;
+        schedule();
+      }
+    }
+    function onVisibility() {
+      if (!document.hidden && refreshMs && !controller.signal.aborted) {
+        window.clearTimeout(timer);
+        void run();
       }
     }
     void run();
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [url, refreshMs, keepPrevious, attempt]);
   const active = state?.url === url ? state : undefined;
   const data = active?.data ?? (url && keepPrevious ? state?.data : undefined);
@@ -253,7 +326,7 @@ function useChartHead(mode: Mode, symbol: string, interval: Interval, active: bo
   const appliedAttempt = useRef(0);
   const refresh = mode === 'live' ? 18000 : mode === 'stock' ? (active ? 12000 : 60000) : 0;
   useEffect(() => {
-    let closed = false;
+    const controller = new AbortController();
     let finished = false;
     let timer: number | undefined;
     const threshold = mode === 'live' ? 8000 : 10000;
@@ -262,10 +335,17 @@ function useChartHead(mode: Mode, symbol: string, interval: Interval, active: bo
     appliedAttempt.current = attempt.sequence;
 
     if (!cached && !forced) void restoreChart(url).then(snapshot => {
-      if (closed || finished || !snapshot || chartSnapshot(url)) return;
+      if (controller.signal.aborted || finished || !snapshot || chartSnapshot(url)) return;
       rememberChart(url, snapshot);
       setState({ url, page: snapshot.page, saved: true });
     });
+
+    function scheduleNext() {
+      if (!controller.signal.aborted && refresh && !document.hidden) {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => void request(false), refresh);
+      }
+    }
 
     async function request(initial: boolean) {
       const current = chartSnapshot(url);
@@ -274,11 +354,16 @@ function useChartHead(mode: Mode, symbol: string, interval: Interval, active: bo
       const needsOpenBar = stockPeriod !== undefined && knownPeriod !== stockPeriod;
       if (initial && !forced && !needsOpenBar && current?.page.bars.length && age < threshold) {
         setState({ url, page: current.page });
-        if (refresh) timer = window.setTimeout(() => void request(false), refresh);
+        scheduleNext();
         return;
       }
       try {
-        const refreshUrl = (path: string) => initial && recovering ? `${path}&reconcile=1` : path;
+        const refreshUrl = (path: string) => {
+          if (!initial || !recovering) return path;
+          const u = new URL(path, location.href);
+          u.searchParams.set('reconcile', '1');
+          return `${u.pathname}${u.search}`;
+        };
         const fullUrl = refreshUrl(url);
         const incremental = Boolean(current?.page.bars.length && mode !== 'lake' && !(forced && initial && !recovering) &&
           age < 180000 && Date.now() - current.fullAt < 300000);
@@ -287,7 +372,7 @@ function useChartHead(mode: Mode, symbol: string, interval: Interval, active: bo
         let fullAt = 0;
         if (current && incremental) {
           const tailUrl = refreshUrl(barsUrl(mode, symbol, interval, undefined, count, true, extended));
-          const fresh = await sharedChartRequest(tailUrl, () => json<BarPage>(tailUrl));
+          const fresh = await sharedChartRequest(tailUrl, () => json<BarPage>(tailUrl, controller.signal));
           const first = fresh.bars[0]?.time;
           const last = current.page.bars.at(-1)!.time;
           if (first !== undefined && first <= last + seconds[interval] && fresh.bars.at(-1)!.time >= last &&
@@ -304,27 +389,38 @@ function useChartHead(mode: Mode, symbol: string, interval: Interval, active: bo
             page = { ...fresh, bars: merged.length === existing.length && merged.every((bar, index) => bar === existing[index]) ? existing : merged };
             fullAt = current.fullAt;
           } else {
-            page = await sharedChartRequest(fullUrl, () => json<BarPage>(fullUrl));
+            page = await sharedChartRequest(fullUrl, () => json<BarPage>(fullUrl, controller.signal));
           }
         } else {
-          page = await sharedChartRequest(fullUrl, () => json<BarPage>(fullUrl));
+          page = await sharedChartRequest(fullUrl, () => json<BarPage>(fullUrl, controller.signal));
         }
-        if (closed) return;
+        if (controller.signal.aborted) return;
         finished = true;
         const updated = Date.now();
         rememberChart(url, { page, updated, fullAt: fullAt || updated }, !fullAt);
         setState({ url, page: chartSnapshot(url)?.page ?? page });
       } catch (failure) {
-        if (!closed) {
+        if (!controller.signal.aborted) {
           const page = chartSnapshot(url)?.page;
           setState({ url, page, saved: !!page, error: failure instanceof Error ? failure.message : 'Bağlantı kesildi.' });
         }
       } finally {
-        if (!closed && refresh) timer = window.setTimeout(() => void request(false), refresh);
+        scheduleNext();
+      }
+    }
+    function onVisibility() {
+      if (!document.hidden && refresh && !controller.signal.aborted) {
+        window.clearTimeout(timer);
+        void request(false);
       }
     }
     void request(true);
-    return () => { closed = true; window.clearTimeout(timer); };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [url, refresh, attempt, stockPeriod]);
   const current = state?.url === url ? state : undefined;
   const data = current?.page ?? cached?.page;
@@ -376,7 +472,10 @@ export function useChartData(mode: Mode, symbol: string, interval: Interval, act
     } catch (error) {
       if (!controller.signal.aborted) {
         retryAfter.current = Date.now() + 4000;
-        setOlder({ url, source, feed, bars: previous ?? [], error: String((error as Error).message) });
+        setOlder({
+          url, source, feed, bars: previous ?? [],
+          error: error instanceof Error ? error.message : 'Önceki sayfa yüklenemedi.',
+        });
       }
     } finally {
       if (inFlight.current === controller) {

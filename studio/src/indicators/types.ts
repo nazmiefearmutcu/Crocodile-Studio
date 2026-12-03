@@ -139,7 +139,8 @@ export const TRADINGVIEW_SWATCHES = [
 ] as const;
 
 export function hexToRgba(input: string, alpha: number): string {
-  const a = Math.max(0, Math.min(1, alpha));
+  const safeAlpha = Number.isFinite(alpha) ? alpha : 1;
+  const a = Math.max(0, Math.min(1, safeAlpha));
   const raw = input.trim();
   if (raw.startsWith('#')) {
     const hex = raw.slice(1);
@@ -193,9 +194,9 @@ export function createStudyInstance(
     const pal = plot.histogramPalette;
     plots[plot.key] = {
       visible: plot.defaultVisible ?? true,
-      color: overrides?.plotColors?.[plot.key] ?? plot.defaultColor,
       ...(plot.defaultColor2 ? { color2: plot.defaultColor2 } : {}),
-      ...(pal ? { color: pal[0], color2: pal[1], color3: pal[2], color4: pal[3] } : {}),
+      ...(pal ? { color2: pal[1], color3: pal[2], color4: pal[3] } : {}),
+      color: overrides?.plotColors?.[plot.key] ?? (pal ? pal[0] : plot.defaultColor),
       width: plot.defaultWidth ?? (plot.kind === 'line' ? 2 : 1),
       lineStyle: plot.defaultLineStyle ?? 'solid',
       axisLabel: plot.defaultAxisLabel ?? true,
@@ -250,7 +251,7 @@ export function formatInstanceCaption(spec: IndicatorSpec, instance: StudyInstan
       parts.push(String(v));
     } else if (def.type === 'source') {
       const s = String(instance.inputs[def.key] ?? def.default);
-      if (s !== 'close' && spec.id !== 'cci') parts.push(s);
+      if (s !== String(def.default)) parts.push(s);
     }
     if (parts.length >= 4) break;
   }

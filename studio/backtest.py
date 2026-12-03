@@ -7,14 +7,18 @@ import math
 from bisect import bisect_left
 from dataclasses import dataclass
 from operator import itemgetter
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-if __package__:
+if TYPE_CHECKING:
     from .alert_service import condition_result, parse_conditions
     from .market import ApiError, JsonObject
 else:
-    from alert_service import condition_result, parse_conditions
-    from market import ApiError, JsonObject
+    if __package__:
+        from .alert_service import condition_result, parse_conditions
+        from .market import ApiError, JsonObject
+    else:
+        from alert_service import condition_result, parse_conditions
+        from market import ApiError, JsonObject
 
 RiskExit = Literal["stop", "target"]
 ScheduledExit = Literal["rule", "time"]
@@ -57,7 +61,11 @@ def _number(
     body: JsonObject, key: str, label: str, minimum: int | float, maximum: int | float
 ) -> float:
     value = body.get(key)
-    if type(value) not in (int, float) or not minimum <= value <= maximum:
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not minimum <= value <= maximum
+    ):
         raise _invalid(f"{label} {minimum} ile {maximum} arasında olmalı.")
     return float(value)
 
@@ -151,6 +159,8 @@ class _Account:
         index: int,
         reason: RiskExit | ScheduledExit | Literal["end"],
         signal_time: int | None = None,
+        *,
+        bars_held: int | None = None,
     ) -> JsonObject:
         position = self.position
         assert position is not None
@@ -173,7 +183,7 @@ class _Account:
             "exitFee": fee,
             "pnl": pnl,
             "returnPct": _checked(pnl / position.cost * 100),
-            "barsHeld": index - position.bar_index + 1,
+            "barsHeld": (index - position.bar_index + 1) if bars_held is None else bars_held,
             "reason": reason,
         }
 
@@ -197,6 +207,7 @@ def simulate(
     end: int,
     *,
     expected_step: int | None = None,
+    periods_per_year: float | None = None,
 ) -> JsonObject:
     """Simulate a half-open window over sorted bars with valid, positive OHLC.
 
@@ -222,40 +233,65 @@ def simulate(
     for index in range(first, limit):
         bar = bars[index]
         time, opening, closing = bar["time"], bar["open"], bar["close"]
+        entered_this_bar = False
         if order and order[0] == "entry":
             account.buy(opening, time, index, order[1])
+            entered_this_bar = account.position is not None
         if (position := account.position) is not None:
-            exposed_bars += 1
             stop, target = _risk_levels(position, settings)
-            if opening <= stop:
-                trades.append(account.sell(opening, time, index, "stop"))
-            elif opening >= target:
-                trades.append(account.sell(opening, time, index, "target"))
-            elif order and order[0] != "entry":
-                reason, signal_time = order
-                trades.append(account.sell(opening, time, index, reason, signal_time))
-            elif bar["low"] <= stop:
-                ambiguous_bars += bar["high"] >= target
-                trades.append(account.sell(stop, time, index, "stop"))
-            elif bar["high"] >= target:
-                trades.append(account.sell(target, time, index, "target"))
+            if not entered_this_bar and opening <= stop:
+                trades.append(
+                    account.sell(opening, time, index, "stop", bars_held=index - position.bar_index)
+                )
+            elif not entered_this_bar and opening >= target:
+                trades.append(
+                    account.sell(
+                        opening, time, index, "target", bars_held=index - position.bar_index
+                    )
+                )
+            elif not entered_this_bar and order and (order[0] == "rule" or order[0] == "time"):
+                reason: ScheduledExit = "rule" if order[0] == "rule" else "time"
+                trades.append(
+                    account.sell(
+                        opening,
+                        time,
+                        index,
+                        reason,
+                        order[1],
+                        bars_held=index - position.bar_index,
+                    )
+                )
+            else:
+                exposed_bars += 1
+                if entered_this_bar:
+                    if bar["low"] < opening and bar["low"] <= stop:
+                        ambiguous_bars += bar["high"] >= target
+                        trades.append(account.sell(min(opening, stop), time, index, "stop"))
+                    elif bar["high"] > opening and bar["high"] >= target:
+                        trades.append(account.sell(target, time, index, "target"))
+                elif bar["low"] <= stop:
+                    ambiguous_bars += bar["high"] >= target
+                    trades.append(account.sell(stop, time, index, "stop"))
+                elif bar["high"] >= target:
+                    trades.append(account.sell(target, time, index, "target"))
 
         order = None
-        previous = bars[index - 1] if index else None
-        if (
-            expected_step is not None
-            and previous is not None
-            and time - previous["time"] != expected_step
-        ):
-            previous = None
-        position = account.position
-        group = settings.exit if position is not None else settings.entry
-        match = group.evaluate(bar, previous)
-        unavailable_signals += match is None
-        if match is True:
-            order = ("rule" if position is not None else "entry", time)
-        elif position is not None and 0 < settings.max_bars <= index - position.bar_index + 1:
-            order = ("time", time)
+        if index < limit - 1:
+            previous = bars[index - 1] if index else None
+            if (
+                expected_step is not None
+                and previous is not None
+                and time - previous["time"] != expected_step
+            ):
+                previous = None
+            position = account.position
+            group = settings.exit if position is not None else settings.entry
+            match = group.evaluate(bar, previous)
+            unavailable_signals += match is None
+            if match is True:
+                order = ("rule" if position is not None else "entry", time)
+            elif position is not None and 0 < settings.max_bars <= index - position.bar_index + 1:
+                order = ("time", time)
 
         if index == limit - 1 and settings.close_at_end:
             if account.position is not None:
@@ -274,6 +310,50 @@ def simulate(
     gains = _checked(sum(trade["pnl"] for trade in trades if trade["pnl"] > 0))
     losses = _checked(-sum(trade["pnl"] for trade in trades if trade["pnl"] < 0))
     wins = sum(trade["pnl"] > 0 for trade in trades)
+    loss_count = sum(trade["pnl"] < 0 for trade in trades)
+    max_consecutive_losses = 0
+    streak = 0
+    for trade in trades:
+        if trade["pnl"] < 0:
+            streak += 1
+            if streak > max_consecutive_losses:
+                max_consecutive_losses = streak
+        else:
+            streak = 0
+
+    returns = [
+        curve[i]["equity"] / curve[i - 1]["equity"] - 1.0
+        for i in range(1, len(curve))
+        if curve[i - 1]["equity"] > 0
+    ]
+    sharpe_ratio: float | None = None
+    if len(returns) >= 2:
+        mean_ret = math.fsum(returns) / len(returns)
+        diffs = [r - mean_ret for r in returns]
+        max_diff = max(abs(d) for d in diffs)
+        if math.isfinite(max_diff) and max_diff > 1e-12 * max(1.0, abs(mean_ret)):
+            # Normalize before squaring so large single-bar moves cannot trigger OverflowError.
+            scaled_sq = math.fsum((d / max_diff) ** 2 for d in diffs)
+            std = max_diff * math.sqrt(scaled_sq / (len(returns) - 1))
+            scale = (
+                math.sqrt(periods_per_year)
+                if periods_per_year is not None and periods_per_year > 0
+                else 1.0
+            )
+            raw_sharpe = mean_ret / std * scale
+            if math.isfinite(raw_sharpe):
+                sharpe_ratio = _checked(raw_sharpe)
+
+    profit_factor: float | None = None
+    if losses > 0:
+        raw_pf = gains / losses
+        if math.isfinite(raw_pf):
+            profit_factor = _checked(raw_pf)
+
+    expectancy_pct: float | None = None
+    if trades:
+        expectancy_pct = _checked(math.fsum(trade["returnPct"] for trade in trades) / len(trades))
+
     fees = sum(trade["entryFee"] + trade["exitFee"] for trade in trades)
     open_position = None
     if account.position is not None:
@@ -288,7 +368,13 @@ def simulate(
             "maxDrawdownPct": max_drawdown,
             "closedTrades": len(trades),
             "winRatePct": wins / len(trades) * 100 if trades else None,
-            "profitFactor": _checked(gains / losses) if losses else None,
+            "profitFactor": profit_factor,
+            "avgWin": _checked(gains / wins) if wins else None,
+            "avgLoss": _checked(losses / loss_count) if loss_count else None,
+            "expectancy": _checked((gains - losses) / len(trades)) if trades else None,
+            "expectancyPct": expectancy_pct,
+            "maxConsecutiveLosses": max_consecutive_losses,
+            "sharpeRatio": sharpe_ratio,
             "fees": _checked(fees),
             "realizedPnl": gains - losses,
             "exposurePct": exposed_bars / (limit - first) * 100,

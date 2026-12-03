@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowDownRight, ArrowUpRight, Bell, X } from 'lucide-react';
 import { price, shortSymbol, writeRequest, type Interval, type Mode } from './data';
+import { ModalDialog } from './ModalDialog';
 
 export type AlertIntent = { mode: Mode; symbol: string; interval: Interval; price?: number; marketPrice?: number; currency?: string | null };
 
@@ -12,7 +13,7 @@ const closingPeriod: Record<Interval, string> = {
 };
 
 export function QuickAlert({ target, close, saved }: { target: AlertIntent; close: () => void; saved: () => void }) {
-  const host = useRef<HTMLDialogElement>(null);
+  const inFlight = useRef<AbortController | null>(null);
   const [manualDirection, setManualDirection] = useState<'up' | 'down'>();
   const [threshold, setThreshold] = useState(target.price != null ? priceInput.format(target.price) : '');
   const [sending, setSending] = useState(false);
@@ -24,33 +25,35 @@ export function QuickAlert({ target, close, saved }: { target: AlertIntent; clos
   const DirectionIcon = direction === 'up' ? ArrowUpRight : ArrowDownRight;
   const symbol = shortSymbol(target.symbol);
   const interval = target.mode === 'live' ? '1s' : target.interval;
-  useEffect(() => { host.current?.showModal(); }, []);
+  useEffect(() => () => { inFlight.current?.abort(); }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!valid || sending) return;
+    inFlight.current?.abort();
+    const controller = new AbortController();
+    inFlight.current = controller;
     setSending(true);
     try {
       await writeRequest('/api/alerts', 'POST', {
         name: `${symbol} · ${priceInput.format(value)} ${direction === 'up' ? 'üstü' : 'altı'}`,
         symbol: target.symbol, mode: target.mode, interval, repeat: false, match: 'all',
         conditions: [{ field: 'close', operator: direction === 'up' ? 'cross-up' : 'cross-down', target: value }],
-      });
-      saved();
+      }, controller.signal);
+      if (!controller.signal.aborted) saved();
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Alarm kaydedilemedi.');
+      if (!controller.signal.aborted) {
+        setError(failure instanceof Error ? failure.message : 'Alarm kaydedilemedi.');
+      }
     } finally {
-      setSending(false);
+      if (inFlight.current === controller) {
+        inFlight.current = null;
+        setSending(false);
+      }
     }
   }
 
-  return <dialog ref={host} onCancel={close} className="dialog quick-alert" aria-label="Fiyat alarmı" onClick={event => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (event.target === event.currentTarget &&
-      (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) {
-      close();
-    }
-  }}>
+  return <ModalDialog className="dialog quick-alert" ariaLabel="Fiyat alarmı" onClose={close}>
     <div className="dialog-title"><div><h2>{symbol} fiyat alarmı</h2>
       {target.marketPrice != null && <p>Son fiyat {price(target.marketPrice)} {target.currency}</p>}</div>
       <button type="button" className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
@@ -76,5 +79,5 @@ export function QuickAlert({ target, close, saved }: { target: AlertIntent; clos
       <small className="muted">{closingPeriod[interval]} mumun kapanış fiyatı esas alınır.</small>
       {error && <p role="alert" className="negative">{error}</p>}
     </form>
-  </dialog>;
+  </ModalDialog>;
 }

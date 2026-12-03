@@ -1,22 +1,27 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { StrictMode, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import { ModalDialog } from './ModalDialog';
 import {
   Activity, ArrowDownRight, ArrowDownUp, ArrowUpRight, Bell, ChartNoAxesCombined, Database, FolderOpen, Grid2X2,
   LayoutGrid, Radio, Search, Settings2, Star, X,
 } from 'lucide-react';
+import { categories, type Category } from './categories';
 import {
   cancelChartWarmup, percent, price, scheduleChartWarmup, shortSymbol, stockIntervals, timestamp, tone, useRequest, useStored, writeRequest,
   type AlertRule, type AlertState, type Drawing, type Health, type Interval, type Mode, type Overview, type SymbolInfo,
 } from './data';
 import { WorkspacePane, isLegacyDrawingKey, LiveClock, type Slot } from './Workspace';
-import { Market } from './Market';
 import { defaultFlowOptions } from './flow-options';
-import { Settings, type SourcePreference } from './Settings';
-import { QuickAlert, type AlertIntent } from './QuickAlert';
-import { Assets, categories, type Category } from './Assets';
-import { Archive } from './Archive';
+import type { SourcePreference } from './Settings';
+import type { AlertIntent } from './QuickAlert';
+import { ErrorBoundary } from './ErrorBoundary';
 import './studio.css';
 
+const Market = lazy(() => import('./Market').then(module => ({ default: module.Market })));
+const Assets = lazy(() => import('./Assets').then(module => ({ default: module.Assets })));
+const Archive = lazy(() => import('./Archive').then(module => ({ default: module.Archive })));
+const Settings = lazy(() => import('./Settings').then(module => ({ default: module.Settings })));
+const QuickAlert = lazy(() => import('./QuickAlert').then(module => ({ default: module.QuickAlert })));
 const FlowLab = lazy(() => import('./FlowLab').then(module => ({ default: module.FlowLab })));
 const TechnicalAlerts = lazy(() => import('./TechnicalAlerts').then(module => ({ default: module.TechnicalAlerts })));
 const Strategy = lazy(() => import('./Strategy').then(module => ({ default: module.Strategy })));
@@ -44,10 +49,8 @@ function preferredInterval(mode: Mode, symbol: string, preferred?: Interval): In
 function SymbolDialog({ preference, watch, onSelect, onPin, close }: {
   preference: SourcePreference; watch: string[]; onSelect: (symbol: string, mode: Mode) => void; onPin: (symbol: string, mode: Mode) => void; close: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('');
-  useEffect(() => { dialog.current?.showModal(); }, []);
   useEffect(() => {
     const timer = window.setTimeout(() => setFilter(query.trim()), 120);
     return () => window.clearTimeout(timer);
@@ -85,22 +88,24 @@ function SymbolDialog({ preference, watch, onSelect, onPin, close }: {
     results.sort((a, b) => rank(a) - rank(b) || a.label.length - b.label.length || modePriority(a.mode) - modePriority(b.mode));
   }
   const loading = sources.some(([request]) => request.loading);
-  return <dialog ref={dialog} onCancel={close} className="dialog" onClick={event => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (event.target === event.currentTarget &&
-      (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) {
-      close();
-    }
-  }}>
+  const failed = sources.find(([request]) => request.error);
+  return <ModalDialog className="dialog" ariaLabel="Sembol seç" onClose={close}>
     <div className="dialog-title"><h2>Sembol seç</h2>
-      <button className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
+      <button type="button" className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
     <label className="search-field dialog-search"><Search size={18} />
       <input autoFocus spellCheck={false} autoComplete="off" placeholder="Sembol ara" aria-label="Sembol sorgusu" value={query} onChange={event => setQuery(event.target.value)}
-        onKeyDown={event => { const first = results[0]; if (event.key === 'Enter' && first) onSelect(first.id, first.mode); }} />
+        onKeyDown={event => {
+          const first = results[0];
+          if (event.key === 'Enter' && !filtering && !loading && first) onSelect(first.id, first.mode);
+        }} />
     </label>
     <div className="dialog-list">
+      {failed?.[0].error && <div className="inline-error" role="alert">
+        {failed[0].error}{' '}
+        <button type="button" className="text-button" onClick={() => { for (const [request] of sources) if (request.error) request.retry(); }}>Tekrar dene</button>
+      </div>}
       {loading && !results.length && <div className="empty">Semboller aranıyor…</div>}
-      {!loading && !filtering && !results.length && <div className="empty">Eşleşen sembol bulunamadı.</div>}
+      {!loading && !filtering && !failed?.[0].error && !results.length && <div className="empty">Eşleşen sembol bulunamadı.</div>}
       {results.map(symbol => <div className="dialog-row" key={symbol.id}>
         <button onClick={() => onSelect(symbol.id, symbol.mode)} title={symbol.name}>
           <span className="dialog-symbol-main"><strong>{shortSymbol(symbol.id, symbol.label)}</strong>{symbol.name && <small>{symbol.name}</small>}</span>
@@ -110,7 +115,7 @@ function SymbolDialog({ preference, watch, onSelect, onPin, close }: {
           aria-label={`${shortSymbol(symbol.id)} favori`}><Star size={16} /></button>
       </div>)}
     </div>
-  </dialog>;
+  </ModalDialog>;
 }
 
 function App() {
@@ -142,6 +147,17 @@ function App() {
   const [notice, setNotice] = useState('');
   const latestEvent = useRef<number | undefined>(undefined);
   const migrating = useRef(false);
+  const openBistArchive = useCallback(() => { setCategory('archive'); setPage('market'); }, []);
+  const updatePaneDrawings = useCallback((key: string, drawings: Drawing[]) => {
+    setDrawingMap(values => {
+      const next: Record<string, Drawing[]> = {};
+      for (const [entryKey, list] of Object.entries(values)) {
+        if (!isLegacyDrawingKey(entryKey, key)) next[entryKey] = list;
+      }
+      next[key] = drawings;
+      return next;
+    });
+  }, [setDrawingMap]);
   const health = useRequest<Health>('/api/health', 45000);
   const market = useRequest<Overview>(mode === 'live' || page === 'market' || page === 'alerts' ? '/api/overview' : null, 26000);
   const alerts = useRequest<AlertState>('/api/alerts', 5000);
@@ -156,19 +172,28 @@ function App() {
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        if (document.querySelector('dialog[open]') && !dialogOpen) return;
         event.preventDefault();
         setDialogOpen(value => !value);
       }
     }
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
-  }, []);
+  }, [dialogOpen]);
   useEffect(() => {
-    const selector = 'details.study-menu[open], details.chart-menu[open], details.preset-menu[open], details.strategy-download[open]';
+    const selector = 'details.chart-menu[open], details.preset-menu[open], details.strategy-download[open]';
     function outside(event: PointerEvent) {
       const target = event.target as Node | null;
       for (const detail of document.querySelectorAll<HTMLDetailsElement>(selector)) {
         if (!target || !detail.contains(target)) detail.open = false;
+      }
+    }
+    function insideAction(event: MouseEvent) {
+      const target = event.target as HTMLElement | null;
+      const btn = target?.closest('button, a');
+      const detail = target?.closest<HTMLDetailsElement>(selector);
+      if (btn && detail && !btn.closest('summary')) {
+        detail.open = false;
       }
     }
     function escape(event: KeyboardEvent) {
@@ -177,11 +202,29 @@ function App() {
       for (const detail of document.querySelectorAll<HTMLDetailsElement>(selector)) detail.open = false;
     }
     document.addEventListener('pointerdown', outside);
+    document.addEventListener('click', insideAction);
     document.addEventListener('keydown', escape);
     return () => {
       document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('click', insideAction);
       document.removeEventListener('keydown', escape);
     };
+  }, []);
+  useEffect(() => {
+    const url = new URL(location.href);
+    if ((url.searchParams.get('view') ?? 'chart') !== page) {
+      if (page === 'chart') url.searchParams.delete('view');
+      else url.searchParams.set('view', page);
+      history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, [page]);
+  useEffect(() => {
+    function onPop() {
+      const view = new URLSearchParams(location.search).get('view');
+      setPage(tabs.find(tab => tab.id === view)?.id ?? 'chart');
+    }
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
   }, []);
   useEffect(() => {
     if (!notice) return;
@@ -201,9 +244,11 @@ function App() {
     if (!legacyRules.length || migrating.current) return;
     migrating.current = true;
     void writeRequest('/api/alerts/import', 'POST', { rules: legacyRules }).then(() => {
+      migrating.current = false;
       setLegacyRules([]);
       alerts.retry();
     }, () => {
+      migrating.current = false;
       setNotice('Eski tarayıcı alarmları taşınamadı. Kayıtlar tarayıcıda duruyor.');
     });
   }, [legacyRules, setLegacyRules]);
@@ -230,23 +275,34 @@ function App() {
     if (leaveView || (page !== 'flow' && page !== 'strategy')) setPage('chart');
     setDialogOpen(false);
   }
+  function padSlots(values: Slot[], count: number, fallback: Slot): Slot[] {
+    if (values.length >= count) return values;
+    const base = values[0] ?? fallback;
+    return [...values, ...Array.from({ length: count - values.length }, () => ({ ...base }))];
+  }
   function changeMode(next: Mode) {
     setMode(next);
     setActive(0);
+    const target = next === 'live' ? liveSlots : next === 'stock' ? stockSlots : lakeSlots;
+    const fallback = next === 'live' ? homeSlots[0] : stockHome[0];
+    if (target.length && target.length < layout) {
+      slotSetters[next](values => padSlots(values, layout, fallback));
+    }
   }
   function changeInterval(index: number, interval: Interval) {
     setSlots(values => values.map((slot, offset) => offset === index ? { ...slot, interval } : slot));
   }
   function changeLayout(next: number) {
     if (slots.length && slots.length < next) {
-      setSlots(values => [...values, ...Array.from({ length: next - values.length }, () => ({ ...values[0] }))]);
+      setSlots(values => padSlots(values, next, values[0]));
     }
     setActive(index => Math.min(index, next - 1));
     setLayout(next);
   }
   function placeSymbol(symbol: string, index: number) {
+    const nextLayout = layout === 1 ? 2 : layout;
     setSlots(values => {
-      const next = [...values];
+      const next = padSlots([...values], Math.max(nextLayout, index + 1), current ?? values[0] ?? homeSlots[0]);
       const interval = (layout === 1 ? next[0] : next[index])?.interval ?? current?.interval ?? '1d';
       next[index] = { symbol, interval: mode === 'stock' && symbol.startsWith('yahoo_chart:') ? '1d' : interval };
       return next;
@@ -271,9 +327,10 @@ function App() {
     setNotice(`“${name}” düzeni kaydedildi.`);
   }
   function restorePreset(preset: Preset) {
+    const padded = padSlots(preset.slots, preset.layout, preset.slots[0] ?? homeSlots[0]);
     setMode(preset.mode);
     setLayout(preset.layout);
-    slotSetters[preset.mode](preset.slots);
+    slotSetters[preset.mode](padded);
     setActive(0);
     setPage('chart');
     setNotice(`“${preset.name}” düzeni açıldı.`);
@@ -335,7 +392,7 @@ function App() {
         {notice && <div className="notice" role="status">{notice}<button className="tool" aria-label="Bildirimi kapat" onClick={() => setNotice('')}><X size={17} /></button></div>}
         {page === 'chart' && <>
           <div className="workspace-heading">
-            <div><h2>Grafik çalışma alanı</h2><span>{layout === 1 ? 'Tek grafik' : `${layout} grafik`}</span></div>
+            <div>{layout === 1 && current ? <h2>Grafik çalışma alanı</h2> : <h1>Grafik çalışma alanı</h1>}<span>{layout === 1 ? 'Tek grafik' : `${layout} grafik`}</span></div>
             <div className="workspace-actions">
               <details className="preset-menu"><summary className="quiet-button"><FolderOpen size={16} /> <span>Düzenler</span></summary>
                 <div className="preset-options">
@@ -370,24 +427,19 @@ function App() {
               placeSymbol(dragged, chartDropIndex(event));
               clearDrag();
             }}>
-            {slots.slice(0, layout).map((slot, index) => <WorkspacePane key={`${mode}:${index}:${slot.symbol}:${slot.interval}`}
-              index={index} dropTarget={layout > 1 && dropIndex === index} slot={slot} mode={mode}
-              equityLive={health.data?.equityLive} stockStream={health.data?.stockStream}
-              active={active === index} layout={layout} market={mode === 'live' ? quotes.get(slot.symbol) : undefined}
-              watch={watch} setInterval={interval => changeInterval(index, interval)} activate={() => setActive(index)}
-              pin={() => pin(slot.symbol)} alert={intent => { setActive(index); setQuickAlert(intent); }}
-              openBistArchive={() => { setCategory('archive'); setPage('market'); }}
-              alertPrices={alerts.data?.rules.filter(rule => rule.enabled && rule.mode === mode && rule.symbol === slot.symbol &&
-                rule.conditions.length === 1 && rule.conditions[0].field === 'close' && typeof rule.conditions[0].target === 'number')
-                .map(rule => rule.conditions[0].target as number)}
-              drawingMap={drawingMap} setDrawings={(key, drawings) => setDrawingMap(values => {
-                const next: Record<string, Drawing[]> = {};
-                for (const [entryKey, list] of Object.entries(values)) {
-                  if (!isLegacyDrawingKey(entryKey, key)) next[entryKey] = list;
-                }
-                next[key] = drawings;
-                return next;
-              })} />)}
+            {slots.slice(0, layout).map((slot, index) => <ErrorBoundary key={`${mode}:${index}:${slot.symbol}`} label={shortSymbol(slot.symbol)} compact>
+              <WorkspacePane
+                index={index} dropTarget={layout > 1 && dropIndex === index} slot={slot} mode={mode}
+                equityLive={health.data?.equityLive} stockStream={health.data?.stockStream}
+                active={active === index} layout={layout} market={mode === 'live' ? quotes.get(slot.symbol) : undefined}
+                watch={watch} setInterval={interval => changeInterval(index, interval)} activate={() => setActive(index)}
+                pin={() => pin(slot.symbol)} alert={intent => { setActive(index); setQuickAlert(intent); }}
+                openBistArchive={openBistArchive}
+                alertPrices={alerts.data?.rules.filter(rule => rule.enabled && rule.mode === mode && rule.symbol === slot.symbol &&
+                  rule.conditions.length === 1 && rule.conditions[0].field === 'close' && typeof rule.conditions[0].target === 'number')
+                  .map(rule => rule.conditions[0].target as number)}
+                drawingMap={drawingMap} setDrawings={updatePaneDrawings} />
+            </ErrorBoundary>)}
             {dragged && layout === 1 && <div className={`new-pane-target${dropIndex === 1 ? ' over' : ''}`}>
               <Grid2X2 size={23} /> <span>{shortSymbol(dragged)} için ikinci grafik</span>
             </div>}
@@ -399,10 +451,12 @@ function App() {
           <div className="market-categories" aria-label="Varlık sınıfları">{categories.map(([value, label]) =>
             <button className={category === value ? 'quiet-button selected' : 'quiet-button'} key={value}
               onClick={() => setCategory(value)} aria-pressed={category === value}>{label}</button>)}</div>
-          {category === 'crypto' ? <Market overview={market.data} error={market.error} onOpen={symbol => openSymbol(symbol, 'live', true)} onPin={symbol => pin(symbol, 'live')} watch={liveWatch} />
-            : category === 'archive' ? <Archive bistSymbol={mode === 'stock' && current?.symbol.endsWith('@XIST') ? current.symbol : undefined}
-              onOpenBist={symbol => openSymbol(symbol, 'stock', true, '1d')} />
-              : <Assets key={category} category={category} onOpen={symbol => openSymbol(symbol, 'stock', true)} />}
+          <Suspense fallback={<div role="status" className="empty"><span className="spinner" /> Açılıyor…</div>}>
+            {category === 'crypto' ? <Market overview={market.data} error={market.error} retry={market.retry} onOpen={symbol => openSymbol(symbol, 'live', true)} onPin={symbol => pin(symbol, 'live')} watch={liveWatch} />
+              : category === 'archive' ? <Archive bistSymbol={mode === 'stock' && current?.symbol.endsWith('@XIST') ? current.symbol : undefined}
+                onOpenBist={symbol => openSymbol(symbol, 'stock', true, '1d')} />
+                : <Assets key={category} category={category} onOpen={symbol => openSymbol(symbol, 'stock', true)} />}
+          </Suspense>
         </>}
         <Suspense fallback={<div role="status" className="empty"><span className="spinner" /> Açılıyor…</div>}>
         {page === 'flow' && <FlowLab key={`${mode}:${current?.symbol}`} mode={mode} symbol={current?.symbol ?? ''} settings={flowSettings}
@@ -422,11 +476,11 @@ function App() {
       </main>
     </div>
     {dialogOpen && <SymbolDialog preference={preference} watch={[...liveWatch, ...stockWatch, ...lakeWatch]} onSelect={openSymbol} onPin={pin} close={() => setDialogOpen(false)} />}
-    {settingsOpen && <Settings equityLive={health.data?.equityLive} preference={preference} setPreference={next => { setPreference(next); if (next !== 'auto') changeMode(next); }}
-      flow={flowSettings} setFlow={setFlowSettings} close={() => setSettingsOpen(false)} />}
-    {quickAlert && <QuickAlert target={quickAlert} close={() => setQuickAlert(undefined)}
-      saved={() => { setQuickAlert(undefined); alerts.retry(); setNotice('Fiyat alarmı kuruldu.'); }} />}
+    {settingsOpen && <Suspense fallback={null}><Settings equityLive={health.data?.equityLive} preference={preference} setPreference={next => { setPreference(next); if (next !== 'auto') changeMode(next); }}
+      flow={flowSettings} setFlow={setFlowSettings} close={() => setSettingsOpen(false)} /></Suspense>}
+    {quickAlert && <Suspense fallback={null}><QuickAlert target={quickAlert} close={() => setQuickAlert(undefined)}
+      saved={() => { setQuickAlert(undefined); alerts.retry(); setNotice('Fiyat alarmı kuruldu.'); }} /></Suspense>}
   </div>;
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(<StrictMode><ErrorBoundary><App /></ErrorBoundary></StrictMode>);

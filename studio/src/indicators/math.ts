@@ -1,6 +1,10 @@
 import type { Bar } from '../data';
 import type { SourceType } from './types';
 
+function cleanLen(length: number, min = 1): number {
+  return Number.isFinite(length) ? Math.max(min, Math.round(length)) : min;
+}
+
 export function extractSource(bars: readonly Bar[], source: SourceType = 'close'): number[] {
   switch (source) {
     case 'open': return bars.map(b => b.open);
@@ -13,8 +17,21 @@ export function extractSource(bars: readonly Bar[], source: SourceType = 'close'
   }
 }
 
+function exactWindowSum(values: readonly (number | null)[], end: number, len: number): number {
+  // Compensated Neumaier summation avoids residual drift after extreme spikes exit the window.
+  let sum = 0;
+  let comp = 0;
+  for (let j = end - len + 1; j <= end; j++) {
+    const x = values[j]!;
+    const t = sum + x;
+    comp += Math.abs(sum) >= Math.abs(x) ? (sum - t) + x : (x - t) + sum;
+    sum = t;
+  }
+  return sum + comp;
+}
+
 export function sma(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const out: (number | null)[] = new Array(values.length).fill(null);
   let sum = 0;
   let valid = 0;
@@ -24,20 +41,27 @@ export function sma(values: readonly (number | null)[], length: number): (number
       sum += v;
       valid++;
     }
+    let forceExact = false;
     if (i >= len) {
       const old = values[i - len];
       if (old != null && Number.isFinite(old)) {
+        if (Math.abs(old) > Math.abs(sum) * 0.25) forceExact = true;
         sum -= old;
         valid--;
       }
     }
-    if (i >= len - 1 && valid === len) out[i] = sum / len;
+    if (i >= len - 1 && valid === len) {
+      if (len <= 64 || forceExact || (i - len + 1) % 64 === 0) {
+        sum = exactWindowSum(values, i, len);
+      }
+      out[i] = sum / len;
+    }
   }
   return out;
 }
 
 export function ema(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const alpha = 2 / (len + 1);
   const out: (number | null)[] = new Array(values.length).fill(null);
   let prev: number | null = null;
@@ -51,7 +75,7 @@ export function ema(values: readonly (number | null)[], length: number): (number
 }
 
 export function rma(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const alpha = 1 / len;
   const out: (number | null)[] = new Array(values.length).fill(null);
   let prev: number | null = null;
@@ -82,7 +106,7 @@ export function rma(values: readonly (number | null)[], length: number): (number
 }
 
 export function wma(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const denom = (len * (len + 1)) / 2;
   const out: (number | null)[] = new Array(values.length).fill(null);
   for (let i = len - 1; i < values.length; i++) {
@@ -99,7 +123,7 @@ export function wma(values: readonly (number | null)[], length: number): (number
 }
 
 export function hma(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const half = Math.max(1, Math.floor(len / 2));
   const sqrtLen = Math.max(1, Math.round(Math.sqrt(len)));
   const w1 = wma(values, half);
@@ -122,7 +146,7 @@ export function tema(values: readonly (number | null)[], length: number): (numbe
 }
 
 export function vwma(values: readonly (number | null)[], volumes: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const pv = values.map((v, i) => {
     const vol = volumes[i];
     return v != null && Number.isFinite(v) && vol != null && Number.isFinite(vol) ? v * vol : null;
@@ -133,9 +157,11 @@ export function vwma(values: readonly (number | null)[], volumes: readonly (numb
 }
 
 export function alma(values: readonly (number | null)[], length: number, offset = 0.85, sigma = 6): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
-  const m = offset * (len - 1);
-  const s = len / Math.max(0.1, sigma);
+  const len = cleanLen(length);
+  const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.min(1, offset)) : 0.85;
+  const safeSigma = Number.isFinite(sigma) ? Math.max(0.1, sigma) : 6;
+  const m = safeOffset * (len - 1);
+  const s = len / safeSigma;
   const weights: number[] = [];
   let norm = 0;
   for (let j = 0; j < len; j++) {
@@ -144,6 +170,7 @@ export function alma(values: readonly (number | null)[], length: number, offset 
     norm += w;
   }
   const out: (number | null)[] = new Array(values.length).fill(null);
+  if (!(norm > 0) || !Number.isFinite(norm)) return out;
   for (let i = len - 1; i < values.length; i++) {
     let sum = 0;
     let ok = true;
@@ -158,7 +185,7 @@ export function alma(values: readonly (number | null)[], length: number, offset 
 }
 
 export function lsma(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(2, Math.round(length));
+  const len = cleanLen(length, 2);
   const out: (number | null)[] = new Array(values.length).fill(null);
   const sumX = (len * (len - 1)) / 2;
   const sumX2 = ((len - 1) * len * (2 * len - 1)) / 6;
@@ -198,8 +225,9 @@ export function ma(
   }
 }
 
-export function rollingStd(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+export function rollingStd(values: readonly (number | null)[], length: number, ddof = 0): (number | null)[] {
+  const len = cleanLen(length);
+  const denom = Math.max(1, len - Math.max(0, Math.min(ddof, len - 1)));
   const out: (number | null)[] = new Array(values.length).fill(null);
   for (let i = len - 1; i < values.length; i++) {
     let sum = 0;
@@ -216,13 +244,13 @@ export function rollingStd(values: readonly (number | null)[], length: number): 
       const d = values[j]! - mean;
       sq += d * d;
     }
-    out[i] = Math.sqrt(sq / len);
+    out[i] = Math.sqrt(sq / denom);
   }
   return out;
 }
 
 export function rollingHighest(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const out: (number | null)[] = new Array(values.length).fill(null);
   for (let i = len - 1; i < values.length; i++) {
     let best = -Infinity;
@@ -238,7 +266,7 @@ export function rollingHighest(values: readonly (number | null)[], length: numbe
 }
 
 export function rollingLowest(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const out: (number | null)[] = new Array(values.length).fill(null);
   for (let i = len - 1; i < values.length; i++) {
     let best = Infinity;
@@ -255,8 +283,10 @@ export function rollingLowest(values: readonly (number | null)[], length: number
 
 export function trueRange(bars: readonly Bar[]): number[] {
   return bars.map((bar, i) => {
-    if (i === 0) return bar.high - bar.low;
+    if (!Number.isFinite(bar.high) || !Number.isFinite(bar.low) || !Number.isFinite(bar.close)) return NaN;
+    if (i === 0) return Math.max(0, bar.high - bar.low);
     const prev = bars[i - 1].close;
+    if (!Number.isFinite(prev)) return Math.max(0, bar.high - bar.low);
     return Math.max(bar.high - bar.low, Math.abs(bar.high - prev), Math.abs(bar.low - prev));
   });
 }
@@ -266,7 +296,7 @@ export function atr(bars: readonly Bar[], length: number, smoothing = 'RMA'): (n
 }
 
 export function rsiValues(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   const gains: (number | null)[] = new Array(values.length).fill(null);
   const losses: (number | null)[] = new Array(values.length).fill(null);
   for (let i = 1; i < values.length; i++) {
@@ -289,7 +319,7 @@ export function rsiValues(values: readonly (number | null)[], length: number): (
 }
 
 export function roc(values: readonly (number | null)[], length: number): (number | null)[] {
-  const len = Math.max(1, Math.round(length));
+  const len = cleanLen(length);
   return values.map((v, i) => {
     if (i < len || v == null || !Number.isFinite(v)) return null;
     const prev = values[i - len];

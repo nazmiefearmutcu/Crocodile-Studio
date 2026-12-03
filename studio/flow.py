@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from itertools import groupby, pairwise
 from pathlib import Path
 from threading import BoundedSemaphore
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import duckdb
 
@@ -19,7 +19,7 @@ from crocodile.core.schema.enums import Side
 from crocodile.core.util.time import now_ns
 from crocodile.crypto.exchanges.binance.backfill import parse_aggtrades_page
 
-if __package__:
+if TYPE_CHECKING:
     from .market import (
         NS_PER_SECOND,
         PAGE_SIZE,
@@ -30,15 +30,26 @@ if __package__:
         _spot_pair,
     )
 else:
-    from market import (
-        NS_PER_SECOND,
-        PAGE_SIZE,
-        ApiError,
-        JsonObject,
-        MarketData,
-        _bad_response,
-        _spot_pair,
-    )
+    if __package__:
+        from .market import (
+            NS_PER_SECOND,
+            PAGE_SIZE,
+            ApiError,
+            JsonObject,
+            MarketData,
+            _bad_response,
+            _spot_pair,
+        )
+    else:
+        from market import (
+            NS_PER_SECOND,
+            PAGE_SIZE,
+            ApiError,
+            JsonObject,
+            MarketData,
+            _bad_response,
+            _spot_pair,
+        )
 
 
 LIVE_SECONDS = 3_600
@@ -213,33 +224,46 @@ def _latest_archive_flow(
     window_seconds: int = 21600,
     bar_seconds: int = 900,
 ) -> JsonObject:
-    newest = None
-    if data_dir.is_dir():
-        with Catalog(data_dir) as catalog:
-            connection = catalog.connection
-            fields = {
-                name
-                for (name,) in connection.execute("""
-                    SELECT column_name FROM information_schema.columns
-                    WHERE table_schema = 'main' AND table_name = 'trade'
-                """).fetchall()
-            }
-            projection = _trade_projection(fields)
-            if projection:
-                params = {"symbol": symbol, "start": 0, "end": 2**63 - 1}
-                predicate = ""
-                if source:
-                    params["source"] = source
-                    predicate = "WHERE source = $source"
-                newest = connection.execute(
-                    f"SELECT max(time_ns) FROM ({projection}) AS eligible {predicate}", params
-                ).fetchone()[0]
-    if newest is None:
-        return _footprint(symbol, source, "lake", 0, 0, bar_seconds, levels, [], "lake-recorded")
-    end = newest // NS_PER_SECOND + 1
-    return _lake_flow(
-        data_dir, symbol, max(0, end - window_seconds), end, bar_seconds, levels, source
-    )
+    if not _LAKE_SLOTS.acquire(blocking=False):
+        raise ApiError(503, "busy", "Yerel işlem akışı meşgul. Biraz sonra tekrar deneyin.")
+    try:
+        newest = None
+        if data_dir.is_dir():
+            with Catalog(data_dir) as catalog:
+                connection = catalog.connection
+                connection.execute("SET threads = 2")
+                fields = {
+                    name
+                    for (name,) in connection.execute("""
+                        SELECT column_name FROM information_schema.columns
+                        WHERE table_schema = 'main' AND table_name = 'trade'
+                    """).fetchall()
+                }
+                projection = _trade_projection(fields)
+                if projection:
+                    params = {"symbol": symbol, "start": 0, "end": 2**63 - 1}
+                    predicate = ""
+                    if source:
+                        params["source"] = source
+                        predicate = "WHERE source = $source"
+                    newest_row = connection.execute(
+                        f"SELECT max(time_ns) FROM ({projection}) AS eligible {predicate}", params
+                    ).fetchone()
+                    newest = newest_row[0] if newest_row is not None else None
+        if newest is None:
+            return _footprint(
+                symbol, source, "lake", 0, 0, bar_seconds, levels, [], "lake-recorded"
+            )
+        end = min(MAX_EPOCH, newest // NS_PER_SECOND + 1)
+        start = max(0, end - window_seconds)
+        selected, trades = _lake_trades(data_dir, symbol, start, end, source)
+        return _footprint(
+            symbol, selected, "lake", start, end, bar_seconds, levels, trades, "lake-recorded"
+        )
+    except (duckdb.Error, OSError) as exc:
+        raise ApiError(500, "lake_read_failed", "Yerel işlem kayıtları okunamadı.") from exc
+    finally:
+        _LAKE_SLOTS.release()
 
 
 async def latest_archive_flow(

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowDownUp, ArrowUpRight, Grid2X2, List, Search, Star } from 'lucide-react';
 import { amount, percent, price, shortSymbol, tone, type Overview } from './data';
 import { MarketHeatmap } from './MarketHeatmap';
@@ -6,6 +6,7 @@ import { MarketHeatmap } from './MarketHeatmap';
 type Props = {
   overview?: Overview;
   error?: string;
+  retry?: () => void;
   onOpen: (symbol: string) => void;
   onPin: (symbol: string) => void;
   watch: string[];
@@ -17,7 +18,7 @@ const STABLECOIN_BASES = new Set([
   'USD1', 'USDC', 'USDD', 'USDE', 'USDP', 'USDS', 'USDT', 'UST', 'USTC', 'XUSD',
 ]);
 
-export function Market({ overview, error, onOpen, onPin, watch }: Props) {
+export function Market({ overview, error, retry, onOpen, onPin, watch }: Props) {
   const [filter, setFilter] = useState('');
   const [movement, setMovement] = useState('all');
   const [minimum, setMinimum] = useState('');
@@ -25,6 +26,7 @@ export function Market({ overview, error, onOpen, onPin, watch }: Props) {
   const [descending, setDescending] = useState(true);
   const [view, setView] = useState<'table' | 'map'>('table');
   const [limit, setLimit] = useState(50);
+  useEffect(() => { setLimit(50); }, [filter, minimum, movement, sort, descending, view]);
   const aggregate = useMemo(() => (overview?.rows ?? [])
     .filter(row => !STABLECOIN_BASES.has(row.label.split('/', 1)[0])), [overview]);
   const rows = useMemo(() => {
@@ -64,7 +66,7 @@ export function Market({ overview, error, onOpen, onPin, watch }: Props) {
       <label className="inline-label">Asgari hacim <input aria-label="Asgari 24 saatlik hacim" type="number" min={0} placeholder="USDT" value={minimum} onChange={event => setMinimum(event.target.value)} /></label>
       <span className="result-count">{view === 'map' && rows.length > HEATMAP_LIMIT ? `${HEATMAP_LIMIT} / ${rows.length} parite` : `${rows.length} sonuç`}</span>
     </div>
-    {error && <div className="inline-error" role="alert">{error}</div>}
+    {error && <div className="inline-error" role="alert">{error} {retry && <button className="text-button" onClick={retry}>Tekrar dene</button>}</div>}
     {!overview && !error ? <div className="empty">Piyasa verisi alınıyor…</div> : null}
     {overview && !rows.length ? <div className="empty">Bu filtrelerle eşleşen parite bulunamadı.</div> : null}
     {view === 'map' && rows.length > 0 && <MarketHeatmap rows={rows.slice(0, HEATMAP_LIMIT)} onOpen={onOpen} />}

@@ -19,8 +19,13 @@ type Level = { low: number; high: number; buy: number; sell: number; unknown: nu
 
 function profile(trades: Trade[], groups: number) {
   if (!trades.length) return [];
-  const low = Math.min(...trades.map(trade => trade.price));
-  const high = Math.max(...trades.map(trade => trade.price));
+  let low = trades[0].price;
+  let high = trades[0].price;
+  for (let i = 1; i < trades.length; i++) {
+    const p = trades[i].price;
+    if (p < low) low = p;
+    if (p > high) high = p;
+  }
   const step = (high - low) / groups;
   const levels: Level[] = Array.from({ length: step ? groups : 1 }, (_, index) => ({
     low: low + step * index, high: low + step * (index + 1), buy: 0, sell: 0, unknown: 0,
@@ -41,8 +46,15 @@ export function OrderFlow({ mode = 'live', symbol }: { mode?: Mode; symbol: stri
   const trades = request.data?.trades ?? [];
   const rangeProfile = request.data?.rangeProfile ?? [];
   const levels = useMemo(() => profile(trades, groups), [trades, groups]);
-  const max = Math.max(1e-12, ...levels.map(level => level.buy + level.sell + level.unknown));
-  const rangeMax = Math.max(1e-12, ...rangeProfile.map(bucket => bucket[1]));
+  let max = 1e-12;
+  for (const level of levels) {
+    const total = level.buy + level.sell + level.unknown;
+    if (total > max) max = total;
+  }
+  let rangeMax = 1e-12;
+  for (const bucket of rangeProfile) {
+    if (bucket[1] > rangeMax) rangeMax = bucket[1];
+  }
   const buy = levels.reduce((total, level) => total + level.buy, 0);
   const sell = levels.reduce((total, level) => total + level.sell, 0);
   const unknown = levels.reduce((total, level) => total + level.unknown, 0);

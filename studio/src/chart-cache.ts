@@ -9,19 +9,20 @@ let opening: Promise<IDBDatabase | undefined> | undefined;
 
 function database() {
   if (!opening) opening = new Promise(resolve => {
-    if (!globalThis.indexedDB) { resolve(undefined); return; }
+    if (!globalThis.indexedDB) { opening = undefined; resolve(undefined); return; }
     try {
       const request = indexedDB.open('crocodile-studio-charts', 1);
       request.onupgradeneeded = () => {
         request.result.createObjectStore('snapshots').createIndex('updated', 'updated');
       };
-      request.onerror = request.onblocked = () => resolve(undefined);
+      request.onerror = request.onblocked = () => { opening = undefined; resolve(undefined); };
       request.onsuccess = () => {
         const db = request.result;
         db.onversionchange = () => { db.close(); opening = undefined; };
         resolve(db);
       };
     } catch {
+      opening = undefined;
       resolve(undefined);
     }
   });
@@ -43,10 +44,13 @@ export function rememberChart(key: string, snapshot: Snapshot, persist = false) 
   if (!persist || !snapshot.page.bars.length) return;
   void database().then(db => {
     if (!db) return;
-    const store = db.transaction('snapshots', 'readwrite').objectStore('snapshots');
+    const tx = db.transaction('snapshots', 'readwrite');
+    tx.onerror = tx.onabort = () => undefined;
+    const store = tx.objectStore('snapshots');
     store.put(snapshot, key);
     const cursor = store.index('updated').openCursor(null, 'prev');
     let count = 0;
+    cursor.onerror = () => undefined;
     cursor.onsuccess = () => {
       const row = cursor.result;
       if (!row) return;
@@ -60,7 +64,9 @@ export async function restoreChart(key: string) {
   const db = await database();
   if (!db) return undefined;
   return new Promise<Snapshot | undefined>(resolve => {
-    const request = db.transaction('snapshots').objectStore('snapshots').get(key);
+    const tx = db.transaction('snapshots');
+    tx.onerror = tx.onabort = () => resolve(undefined);
+    const request = tx.objectStore('snapshots').get(key);
     request.onsuccess = () => {
       const snapshot = request.result as Snapshot | undefined;
       resolve(snapshot && snapshot.updated > Date.now() - DISK_MAX_AGE && snapshot.page?.bars?.length

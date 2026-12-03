@@ -1,34 +1,25 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
-  AreaSeries, BarSeries, CandlestickSeries, ColorType, CrosshairMode, HistogramSeries,
+  AreaSeries, BarSeries, CandlestickSeries, HistogramSeries,
   LineSeries, LineStyle, PriceScaleMode, createChart,
   type IChartApi, type IPaneApi, type IPriceLine, type ISeriesApi, type MouseEventParams, type SeriesType, type Time, type UTCTimestamp,
 } from 'lightweight-charts';
 import { ChevronsRight, ImageDown, Maximize, Plus } from 'lucide-react';
-import { amount, livePrice, price, timestamp, type Bar, type ChartType, type Drawing, type Interval } from './data';
-import { Drawings } from './Drawings';
+import { findBarIndex } from './binary-search';
+import { baseChartOptions } from './chart-theme';
+import { livePrice, price, type Bar, type ChartType, type Drawing, type Interval } from './data';
 import { localChartTick, projectedChartTime, projectedTimeLabel } from './chart-time';
 import { sessionLabels, StockSessionShading } from './stock-sessions';
 import { ChartIndicators, IndicatorLegends, OverlayIndicatorValues, type DeltaPane } from './chart-indicators';
 import { StudyComputeCache } from './indicators/compute';
 import { hexToRgba, type StudyInstance } from './indicators/types';
 
+const Drawings = lazy(() => import('./Drawings').then(module => ({ default: module.Drawings })));
+
 const up = '#4ec7ae';
 const down = '#ef7987';
 const seriesOptions = { priceLineVisible: false, lastValueVisible: false };
 const time = (value: number) => value as UTCTimestamp;
-
-function findBarIndex(bars: readonly Bar[] | undefined, target: number | undefined) {
-  if (!bars || target === undefined) return undefined;
-  let low = 0;
-  let high = bars.length - 1;
-  while (low <= high) {
-    const index = Math.floor((low + high) / 2);
-    if (bars[index].time === target) return index;
-    if (bars[index].time < target) low = index + 1;
-    else high = index - 1;
-  }
-}
 
 function pricePoint(bar: Bar, type: ChartType) {
   const t = time(bar.time);
@@ -135,12 +126,19 @@ export function Chart({
   const renderedLive = useRef(new Map<number, Bar>());
   const lastComputedRef = useRef<unknown>(null);
   const lastMergedBarsRef = useRef<readonly Bar[] | null>(null);
+  const lastAuxSyncRef = useRef({ len: 0, lastTime: 0, prevBar: undefined as Bar | undefined, structureKey: '', volSig: '', deltaSig: '' });
   const quoteLine = useRef<IPriceLine | null>(null);
   const stockSessions = useRef<StockSessionShading | null>(null);
   const [hover, setHover] = useState<number>();
   const [futureCursor, setFutureCursor] = useState<FutureCursor>();
-  const [alarmPoint, setAlarmPoint] = useState<{ y: number; price: number }>();
+  const alarmBtnRef = useRef<HTMLButtonElement>(null);
+  const alarmPriceRef = useRef<number | null>(null);
   const [scrolledBack, setScrolledBack] = useState(false);
+
+  function hideAlarm() {
+    alarmPriceRef.current = null;
+    if (alarmBtnRef.current) alarmBtnRef.current.style.display = 'none';
+  }
   const [drawingContext, setDrawingContext] = useState<{
     chart: IChartApi; series: ISeriesApi<SeriesType>; toolbar: HTMLDivElement; host: HTMLDivElement; indicators: ChartIndicators; deltaPane?: IPaneApi<Time>;
   }>();
@@ -167,8 +165,8 @@ export function Chart({
   }, [bars, liveBars, replay]);
 
   const computed = useMemo(
-    () => studyCache.current!.computeAll(mergedBars, studies, { vwapTimeZone, interval, stock }),
-    [mergedBars, studies, vwapTimeZone, interval, stock],
+    () => studyCache.current!.computeAll(mergedBars, studies, { vwapTimeZone, interval, stock, futureSessions }),
+    [mergedBars, studies, vwapTimeZone, interval, stock, futureSessions],
   );
 
   const volumeStudy = studies.find(s => s.type === 'volume');
@@ -178,30 +176,18 @@ export function Chart({
     if (!host.current) return;
     setHover(undefined);
     setFutureCursor(undefined);
-    setAlarmPoint(undefined);
+    hideAlarm();
     setScrolledBack(false);
     const activeStudies = studiesRef.current;
-    const chart = createChart(host.current, {
-      autoSize: true,
-      layout: {
-        background: { type: ColorType.Solid, color: '#101c2d' }, textColor: '#9cadaf', fontFamily: 'Segoe UI, sans-serif',
-        attributionLogo: false,
-        panes: { separatorColor: '#26394f', separatorHoverColor: '#40546e' },
-      },
-      grid: { vertLines: { color: '#20314866' }, horzLines: { color: '#20314890' } },
-      crosshair: {
-        mode: CrosshairMode.Normal,
-        horzLine: { color: '#859bb6', labelBackgroundColor: '#334964' },
-        vertLine: { color: '#859bb6', labelBackgroundColor: '#334964' },
-      },
+    const chart = createChart(host.current, baseChartOptions({
+      fontFamily: 'Segoe UI, sans-serif',
       localization: {
-        locale: 'tr-TR',
         timeFormatter: (value: Time) => projectedTimeLabel(Number(value), timeFormatRef.current.interval, timeFormatRef.current.stock),
       },
-      timeScale: { borderColor: '#26394f', timeVisible: true, secondsVisible: showSeconds, rightOffset: 6, barSpacing: 8, fixLeftEdge: true, tickMarkFormatter: localChartTick },
-      rightPriceScale: { borderColor: '#26394f', scaleMargins: { top: .10, bottom: .16 } },
+      timeScale: { secondsVisible: showSeconds, rightOffset: 6, barSpacing: 8, fixLeftEdge: true, tickMarkFormatter: localChartTick },
+      rightPriceScale: { scaleMargins: { top: .10, bottom: .16 } },
       leftPriceScale: { visible: compareOn, borderColor: '#26394f' },
-    });
+    }));
     api.current = chart;
     main.current = buildPrice(chart, type);
     stockSessions.current = new StockSessionShading();
@@ -217,6 +203,7 @@ export function Chart({
     firstTime.current = undefined;
     renderedBars.current = [];
     wasReplay.current = false;
+    renderedLive.current.clear();
     lastComputedRef.current = null;
     lastMergedBarsRef.current = null;
 
@@ -299,7 +286,7 @@ export function Chart({
       stockSessions.current = null;
       indicators.current = null;
     };
-  }, [type, structureKey, compareOn, showSeconds]);
+  }, [type, structureKey, compareOn]);
 
   useEffect(() => {
     main.current?.priceScale().applyOptions({ mode: log ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal });
@@ -307,7 +294,11 @@ export function Chart({
 
   useEffect(() => {
     main.current?.applyOptions({ priceLineVisible: !quoteAxis, lastValueVisible: !quoteAxis });
-  }, [quoteAxis, type, structureKey, compareOn, showSeconds]);
+  }, [quoteAxis, type, structureKey, compareOn]);
+
+  useEffect(() => {
+    api.current?.timeScale().applyOptions({ secondsVisible: showSeconds });
+  }, [showSeconds]);
 
   useEffect(() => {
     const primary = main.current;
@@ -323,7 +314,7 @@ export function Chart({
         axisLabelTextColor: '#101c2d', title: '',
       });
     }
-  }, [quoteAxis, latestPrice, type, structureKey, compareOn, showSeconds]);
+  }, [quoteAxis, latestPrice, type, structureKey, compareOn]);
 
   useEffect(() => {
     const chart = api.current;
@@ -405,7 +396,16 @@ export function Chart({
   // Sync computed indicator series, styles, volume, and delta
   useEffect(() => {
     if (!api.current) return;
-    const dataChanged = lastComputedRef.current !== computed || lastMergedBarsRef.current !== mergedBars;
+    const prevBars = lastMergedBarsRef.current;
+    const prevAux = lastAuxSyncRef.current;
+    const tailIdx = mergedBars.length - 1;
+    const isTailUpdate = prevBars !== null && mergedBars.length > 0
+      && mergedBars.length === prevAux.len
+      && mergedBars[tailIdx].time >= prevAux.lastTime
+      && (mergedBars.length < 2 || mergedBars[mergedBars.length - 2] === prevAux.prevBar)
+      && prevAux.structureKey === structureKey;
+
+    const dataChanged = lastComputedRef.current !== computed || prevBars !== mergedBars;
     if (dataChanged) {
       indicators.current?.syncData(studies, mergedBars, computed);
       lastComputedRef.current = computed;
@@ -414,41 +414,78 @@ export function Chart({
       indicators.current?.applyStyles(studies, mergedBars, computed);
     }
 
+    let volSig = prevAux.volSig;
     if (volume.current && volumeStudy) {
       const vStyle = volumeStudy.plots.volume;
       const alpha = volumeStudy.fill?.visible === false ? 0 : (volumeStudy.fill?.opacity ?? 0.32);
       const upCol = hexToRgba(vStyle?.color ?? '#26a69a', alpha);
       const downCol = hexToRgba(vStyle?.color2 ?? '#ef5350', alpha);
-      volume.current.applyOptions({ visible: volumeStudy.visible && (vStyle?.visible ?? true) });
-      volume.current.setData(mergedBars.map(bar => volumePoint(bar, upCol, downCol)));
+      const maStyle = volumeStudy.plots.ma;
+      const maData = computed.get(volumeStudy.id)?.plots.ma;
+      volSig = JSON.stringify([volumeStudy.visible, vStyle, alpha, volumeStudy.inputs.showMa, maStyle]);
+      const volStyleChanged = volSig !== prevAux.volSig;
+      if (volStyleChanged) {
+        volume.current.applyOptions({ visible: volumeStudy.visible && (vStyle?.visible ?? true) });
+      }
+      if (isTailUpdate && !volStyleChanged) {
+        volume.current.update(volumePoint(mergedBars[tailIdx], upCol, downCol));
+      } else if (dataChanged || volStyleChanged) {
+        volume.current.setData(mergedBars.map(bar => volumePoint(bar, upCol, downCol)));
+      }
       if (volumeMa.current) {
-        const maStyle = volumeStudy.plots.ma;
-        const maData = computed.get(volumeStudy.id)?.plots.ma;
-        volumeMa.current.applyOptions({
-          visible: volumeStudy.visible && Boolean(volumeStudy.inputs.showMa) && (maStyle?.visible ?? true),
-          color: maStyle?.color ?? '#ff9800',
-          lineWidth: maStyle?.width ?? 1,
-        });
+        if (volStyleChanged) {
+          volumeMa.current.applyOptions({
+            visible: volumeStudy.visible && Boolean(volumeStudy.inputs.showMa) && (maStyle?.visible ?? true),
+            color: maStyle?.color ?? '#ff9800',
+            lineWidth: maStyle?.width ?? 1,
+          });
+        }
         if (maData) {
-          volumeMa.current.setData(mergedBars.map((bar, i) =>
-            maData[i] == null ? { time: time(bar.time) } : { time: time(bar.time), value: maData[i]! }));
+          if (isTailUpdate && !volStyleChanged) {
+            const v = maData[tailIdx];
+            volumeMa.current.update(v == null ? { time: time(mergedBars[tailIdx].time) } : { time: time(mergedBars[tailIdx].time), value: v });
+          } else if (dataChanged || volStyleChanged) {
+            volumeMa.current.setData(mergedBars.map((bar, i) =>
+              maData[i] == null ? { time: time(bar.time) } : { time: time(bar.time), value: maData[i]! }));
+          }
         }
       }
     }
 
-    if (delta.current && deltaStudy && !hasArchiveDelta) {
+    let deltaSig = prevAux.deltaSig;
+    if (delta.current && deltaStudy) {
       const dStyle = deltaStudy.plots.delta;
-      const upCol = dStyle?.color ?? up;
-      const downCol = dStyle?.color2 ?? down;
-      delta.current.applyOptions({ visible: deltaStudy.visible && (dStyle?.visible ?? true) });
-      delta.current.setData(stock ? [] : mergedBars.map(bar => deltaPoint(bar, upCol, downCol)));
       const zeroLvl = deltaStudy.levels?.zero;
-      deltaZero.current?.applyOptions({
-        color: zeroLvl?.color ?? '#74859d80',
-        lineVisible: deltaStudy.visible && (zeroLvl?.visible ?? true),
-      });
+      deltaSig = JSON.stringify([deltaStudy.visible, dStyle, zeroLvl, hasArchiveDelta, stock]);
+      const deltaStyleChanged = deltaSig !== prevAux.deltaSig;
+      if (deltaStyleChanged) {
+        deltaZero.current?.applyOptions({
+          color: zeroLvl?.color ?? '#74859d80',
+          lineVisible: deltaStudy.visible && (zeroLvl?.visible ?? true),
+        });
+      }
+      if (!hasArchiveDelta) {
+        const upCol = dStyle?.color ?? up;
+        const downCol = dStyle?.color2 ?? down;
+        if (deltaStyleChanged) {
+          delta.current.applyOptions({ visible: deltaStudy.visible && (dStyle?.visible ?? true) });
+        }
+        if (isTailUpdate && !deltaStyleChanged && !stock) {
+          delta.current.update(deltaPoint(mergedBars[tailIdx], upCol, downCol));
+        } else if (dataChanged || deltaStyleChanged) {
+          delta.current.setData(stock ? [] : mergedBars.map(bar => deltaPoint(bar, upCol, downCol)));
+        }
+      }
     }
-  }, [mergedBars, studies, computed, structureKey, type, compareOn, showSeconds, stock, hasArchiveDelta, volumeStudy, deltaStudy]);
+    lastAuxSyncRef.current = {
+      len: mergedBars.length,
+      lastTime: tailIdx >= 0 ? mergedBars[tailIdx].time : 0,
+      prevBar: mergedBars.length >= 2 ? mergedBars[mergedBars.length - 2] : undefined,
+      structureKey,
+      volSig,
+      deltaSig,
+    };
+  }, [mergedBars, studies, computed, structureKey, type, compareOn, stock, hasArchiveDelta, volumeStudy, deltaStudy]);
 
   useEffect(() => {
     if (!compare.current) return;
@@ -466,7 +503,7 @@ export function Chart({
     const downCol = dStyle?.color2 ?? down;
     delta.current.applyOptions({ visible: (deltaStudy?.visible ?? true) && (dStyle?.visible ?? true) });
     delta.current.setData(Array.from(archiveDelta, ([stamp, value]) => signedVolumePoint(stamp, value, upCol, downCol)));
-  }, [archiveDelta, type, structureKey, compareOn, showSeconds, deltaStudy]);
+  }, [archiveDelta, type, structureKey, compareOn, deltaStudy]);
 
   function saveImage() {
     if (!api.current) return;
@@ -510,9 +547,18 @@ export function Chart({
     </div>
     <div className="chart-stage" onPointerMove={event => {
       if ((event.target as Element).tagName === 'CANVAS' && event.buttons === 0 && event.pointerType === 'mouse') {
-        setAlarmPoint(priceAt(event.clientY));
+        const pt = priceAt(event.clientY);
+        const btn = alarmBtnRef.current;
+        if (!pt || !btn) {
+          hideAlarm();
+          return;
+        }
+        alarmPriceRef.current = pt.price;
+        btn.style.display = '';
+        btn.style.transform = `translate3d(0, ${pt.y}px, 0)`;
+        btn.title = `${price(pt.price)} seviyesine alarm kur`;
       }
-    }} onPointerLeave={() => { setAlarmPoint(undefined); setFutureCursor(undefined); }} onContextMenu={event => {
+    }} onPointerLeave={() => { hideAlarm(); setFutureCursor(undefined); }} onContextMenu={event => {
       const point = priceAt(event.clientY);
       if (!point || !alertAt) return;
       event.preventDefault();
@@ -540,14 +586,14 @@ export function Chart({
           transform: `translateX(clamp(${-futureTime.x}px, -50%, calc(${futureTime.width - futureTime.x}px - 100%)))` }}>
         {projectedTimeLabel(futureTime.time, interval, stock)}
       </time>}
-      {alarmPoint && alertAt && !replay && <button className="axis-alarm" type="button" style={{ top: alarmPoint.y }}
-        title={`${price(alarmPoint.price)} seviyesine alarm kur`} aria-label="Bu fiyata alarm kur"
-        onClick={() => alertAt(alarmPoint.price)}><Plus size={15} /></button>}
+      {alertAt && !replay && !compact && <button ref={alarmBtnRef} className="axis-alarm" type="button"
+        style={{ top: 0, display: 'none' }} aria-label="Bu fiyata alarm kur"
+        onClick={() => { if (alarmPriceRef.current != null) alertAt(alarmPriceRef.current); }}><Plus size={15} /></button>}
       {scrolledBack && !replay && <button className="chart-latest quiet-button" type="button"
         onClick={() => api.current?.timeScale().scrollToRealTime()}><ChevronsRight size={16} /> Son bara dön</button>}
-      {!compact && drawingContext && <Drawings chart={drawingContext.chart} series={drawingContext.series}
+      {!compact && drawingContext && <Suspense fallback={null}><Drawings chart={drawingContext.chart} series={drawingContext.series}
         toolbar={drawingContext.toolbar} host={drawingContext.host} drawings={drawings} onChange={setDrawings}
-        bars={mergedBars} interval={interval} stock={stock} futureSessions={futureSessions} readOnly={replay} />}
+        bars={mergedBars} interval={interval} stock={stock} futureSessions={futureSessions} readOnly={replay} /></Suspense>}
     </div>
   </div>;
 }

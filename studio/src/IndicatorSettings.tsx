@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useId, useRef, useState, type KeyboardEvent } from 'react';
 import { RotateCcw, X } from 'lucide-react';
 import { INDICATOR_MAP, SOURCE_OPTIONS } from './indicators/catalog';
+import { ModalDialog } from './ModalDialog';
 import {
   createStudyInstance, normalizeHex, TRADINGVIEW_SWATCHES,
   type LineStyleName, type StudyInstance,
@@ -17,7 +18,7 @@ function ColorField({ label, value, onChange }: { label?: string; value: string;
     <div className="tv-swatches">
       {TRADINGVIEW_SWATCHES.slice(0, 8).map(swatch => (
         <button type="button" key={swatch} className={`tv-swatch${hex === swatch ? ' selected' : ''}`}
-          style={{ background: swatch }} aria-label={`Renk ${swatch}`} onClick={() => onChange(swatch)} />
+          style={{ background: swatch }} aria-label={`Renk ${swatch}`} aria-pressed={hex === swatch} onClick={() => onChange(swatch)} />
       ))}
     </div>
   </div>;
@@ -32,15 +33,20 @@ export function IndicatorSettings({
   onCancel: () => void;
 }) {
   const spec = INDICATOR_MAP[instance.type];
-  const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<'inputs' | 'style'>(spec?.inputs.length ? 'inputs' : 'style');
   const [draft, setDraft] = useState<StudyInstance>(() => structuredClone(instance));
-
-  useEffect(() => {
-    dialog.current?.showModal();
-  }, []);
+  const [numberDrafts, setNumberDrafts] = useState<Record<string, string>>({});
+  const baseId = useId();
+  const inputsTabRef = useRef<HTMLButtonElement>(null);
+  const styleTabRef = useRef<HTMLButtonElement>(null);
 
   if (!spec) return null;
+
+  const hasInputs = spec.inputs.length > 0;
+  const inputsTabId = `${baseId}-inputs-tab`;
+  const inputsPanelId = `${baseId}-inputs-panel`;
+  const styleTabId = `${baseId}-style-tab`;
+  const stylePanelId = `${baseId}-style-panel`;
 
   function apply(next: StudyInstance) {
     setDraft(next);
@@ -78,15 +84,25 @@ export function IndicatorSettings({
     apply(createStudyInstance(spec, { id: draft.id, visible: true }));
   }
 
-  return <dialog ref={dialog} onCancel={onCancel} className="dialog indicator-settings-dialog"
-    aria-label={`${spec.name} ayarları`}
-    onClick={event => {
-      const rect = event.currentTarget.getBoundingClientRect();
-      if (event.target === event.currentTarget &&
-        (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) {
-        onCancel();
-      }
-    }}>
+  function handleTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (!hasInputs) return;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      const next = tab === 'inputs' ? 'style' : 'inputs';
+      setTab(next);
+      (next === 'inputs' ? inputsTabRef : styleTabRef).current?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setTab('inputs');
+      inputsTabRef.current?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      setTab('style');
+      styleTabRef.current?.focus();
+    }
+  }
+
+  return <ModalDialog className="dialog indicator-settings-dialog" ariaLabel={`${spec.name} ayarları`} onClose={onCancel}>
     <div className="dialog-title">
       <div>
         <h2>{spec.name}</h2>
@@ -95,25 +111,44 @@ export function IndicatorSettings({
       <button type="button" className="tool" aria-label="Kapat" onClick={onCancel}><X size={20} /></button>
     </div>
 
-    <div className="tv-settings-tabs" role="tablist">
-      {spec.inputs.length > 0 && (
-        <button type="button" role="tab" aria-selected={tab === 'inputs'} className={tab === 'inputs' ? 'selected' : ''}
-          onClick={() => setTab('inputs')}>Girdiler</button>
+    <div className="tv-settings-tabs" role="tablist" aria-label={`${spec.name} sekmeleri`} onKeyDown={handleTabKeyDown}>
+      {hasInputs && (
+        <button ref={inputsTabRef} id={inputsTabId} type="button" role="tab" aria-selected={tab === 'inputs'}
+          aria-controls={inputsPanelId} tabIndex={tab === 'inputs' ? 0 : -1}
+          className={tab === 'inputs' ? 'selected' : ''} onClick={() => setTab('inputs')}>Girdiler</button>
       )}
-      <button type="button" role="tab" aria-selected={tab === 'style'} className={tab === 'style' ? 'selected' : ''}
-        onClick={() => setTab('style')}>Stil</button>
+      <button ref={styleTabRef} id={styleTabId} type="button" role="tab" aria-selected={tab === 'style'}
+        aria-controls={stylePanelId} tabIndex={tab === 'style' ? 0 : -1}
+        className={tab === 'style' ? 'selected' : ''} onClick={() => setTab('style')}>Stil</button>
     </div>
 
-    <div className="tv-settings-body">
+    <div className="tv-settings-body" role="tabpanel" id={tab === 'inputs' ? inputsPanelId : stylePanelId}
+      aria-labelledby={tab === 'inputs' ? inputsTabId : styleTabId}>
       {tab === 'inputs' && <div className="tv-inputs-grid">
         {spec.inputs.map(def => {
           const val = draft.inputs[def.key] ?? def.default;
           if (def.type === 'number') {
             return <label key={def.key} className="tv-input-row">
               <span>{def.label}</span>
-              <input type="number" min={def.min} max={def.max} step={def.step ?? 1} value={Number(val)}
+              <input type="number" min={def.min} max={def.max} step={def.step ?? 1} value={numberDrafts[def.key] ?? String(val)}
                 onChange={event => {
-                  const parsed = Number(event.target.value);
+                  const raw = event.target.value;
+                  setNumberDrafts(prev => ({ ...prev, [def.key]: raw }));
+                  if (raw.trim() === '') return;
+                  const parsed = Number(raw);
+                  if (Number.isFinite(parsed) && parsed >= def.min && parsed <= def.max) {
+                    updateInput(def.key, parsed);
+                  }
+                }}
+                onBlur={() => {
+                  const raw = numberDrafts[def.key];
+                  setNumberDrafts(prev => {
+                    const next = { ...prev };
+                    delete next[def.key];
+                    return next;
+                  });
+                  if (raw === undefined || raw.trim() === '') return;
+                  const parsed = Number(raw);
                   if (Number.isFinite(parsed)) {
                     updateInput(def.key, Math.min(def.max, Math.max(def.min, parsed)));
                   }
@@ -263,13 +298,25 @@ export function IndicatorSettings({
     </div>
 
     <div className="tv-settings-foot">
-      <button type="button" className="quiet-button" onClick={resetDefaults}>
+      <button type="button" className="quiet-button" onClick={() => { setNumberDrafts({}); resetDefaults(); }}>
         <RotateCcw size={14} /> Varsayılanlara sıfırla
       </button>
       <div className="tv-settings-actions">
         <button type="button" className="quiet-button" onClick={onCancel}>İptal</button>
-        <button type="button" className="accent-button" onClick={() => onCommit(draft)}>Tamam</button>
+        <button type="button" className="accent-button" onClick={() => {
+          const flushed = structuredClone(draft);
+          for (const def of spec.inputs) {
+            if (def.type !== 'number') continue;
+            const raw = numberDrafts[def.key];
+            if (raw === undefined || raw.trim() === '') continue;
+            const parsed = Number(raw);
+            if (Number.isFinite(parsed)) {
+              flushed.inputs[def.key] = Math.min(def.max, Math.max(def.min, parsed));
+            }
+          }
+          onCommit(flushed);
+        }}>Tamam</button>
       </div>
     </div>
-  </dialog>;
+  </ModalDialog>;
 }

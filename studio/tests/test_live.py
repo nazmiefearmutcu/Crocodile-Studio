@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import aiohttp
 import pytest
@@ -21,14 +23,18 @@ STREAM_FEED = {
 }
 
 
-async def _take(queue: asyncio.Queue):
+async def _take[T](queue: asyncio.Queue[T]) -> T:
     return await asyncio.wait_for(queue.get(), 5)
 
 
 @asynccontextmanager
-async def _exchange(monkeypatch):
-    connections = asyncio.Queue()
-    received = asyncio.Queue()
+async def _exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[
+    tuple[live.StudioLive, asyncio.Queue[web.WebSocketResponse], asyncio.Queue[Any]]
+]:
+    connections: asyncio.Queue[web.WebSocketResponse] = asyncio.Queue()
+    received: asyncio.Queue[Any] = asyncio.Queue()
 
     async def stream(request: web.Request) -> web.WebSocketResponse:
         socket = web.WebSocketResponse(autoping=False)
@@ -46,6 +52,7 @@ async def _exchange(monkeypatch):
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
+    assert runner.addresses
     url = f"ws://127.0.0.1:{runner.addresses[0][1]}/stream"
     monkeypatch.setattr(live, "BINANCE_STREAM", url)
     try:
@@ -59,7 +66,7 @@ async def _exchange(monkeypatch):
         await runner.cleanup()
 
 
-def _trade(pair: str, trade_id: int = 10, *, price: str = "100.25") -> dict:
+def _trade(pair: str, trade_id: int = 10, *, price: str = "100.25") -> dict[str, Any]:
     return {
         "stream": pair.lower() + "@aggTrade",
         "data": {
@@ -77,7 +84,7 @@ def _trade(pair: str, trade_id: int = 10, *, price: str = "100.25") -> dict:
     }
 
 
-def _bar(interval: str, *, empty: bool = False) -> dict:
+def _bar(interval: str, *, empty: bool = False) -> dict[str, Any]:
     return {
         "stream": "btcusdt@kline_" + interval,
         "data": {
@@ -104,14 +111,16 @@ def _bar(interval: str, *, empty: bool = False) -> dict:
     }
 
 
-async def _ack(socket, received, method: str, streams: list[str]) -> None:
+async def _ack(
+    socket: web.WebSocketResponse, received: asyncio.Queue[Any], method: str, streams: list[str]
+) -> None:
     command = await _take(received)
     assert command["method"] == method
     assert command["params"] == sorted(streams)
     await socket.send_json({"id": command["id"], "result": None})
 
 
-async def test_multiplexes_and_retains_only_active_streams(monkeypatch) -> None:
+async def test_multiplexes_and_retains_only_active_streams(monkeypatch: pytest.MonkeyPatch) -> None:
     async with (
         _exchange(monkeypatch) as (feed, connections, received),
         feed.subscribe("binance:BTCUSDT", "1s") as second,
@@ -190,7 +199,7 @@ async def test_multiplexes_and_retains_only_active_streams(monkeypatch) -> None:
     assert feed._worker is None
 
 
-async def test_reports_gaps_and_recreates_subscriptions(monkeypatch) -> None:
+async def test_reports_gaps_and_recreates_subscriptions(monkeypatch: pytest.MonkeyPatch) -> None:
     async with (
         _exchange(monkeypatch) as (feed, connections, received),
         feed.subscribe("binance:BTCUSDT", "1s") as queue,
@@ -221,7 +230,9 @@ async def test_reports_gaps_and_recreates_subscriptions(monkeypatch) -> None:
         assert (await _take(queue))["id"] == "11"
 
 
-async def test_slow_consumer_receives_gap_marker_and_recovers(monkeypatch) -> None:
+async def test_slow_consumer_receives_gap_marker_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(live, "QUEUE_SIZE", 3)
     async with (
         _exchange(monkeypatch) as (feed, connections, received),
@@ -247,7 +258,7 @@ async def test_slow_consumer_receives_gap_marker_and_recovers(monkeypatch) -> No
 
 
 async def test_rejects_duplicate_trades_and_marks_observed_id_jump_for_one_pair(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with (
         _exchange(monkeypatch) as (feed, connections, received),
@@ -301,7 +312,7 @@ def test_spot_book_ticker_only_reports_an_exchange_time_when_present() -> None:
     assert quote is not None and quote["sourceTimeNs"] == "1700000000015000000"
 
 
-async def test_invalid_keys_do_not_open_an_upstream_socket(monkeypatch) -> None:
+async def test_invalid_keys_do_not_open_an_upstream_socket(monkeypatch: pytest.MonkeyPatch) -> None:
     async with _exchange(monkeypatch) as (feed, connections, _):
 
         async def rejected(symbol: str, interval: str) -> str:
@@ -313,3 +324,36 @@ async def test_invalid_keys_do_not_open_an_upstream_socket(monkeypatch) -> None:
         assert await rejected("AAPL", "1m") == "unsupported_symbol"
         assert await rejected("binance:BTCUSDT", "30s") == "invalid_interval"
         assert connections.empty()
+
+
+@pytest.mark.asyncio
+async def test_worker_finished_restarts_clean_exit_while_subscribers_remain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with aiohttp.ClientSession() as session:
+        feed = live.StudioLive(session)
+        sub = live._Subscriber(
+            streams=frozenset({"btcusdt@aggTrade"}),
+            queue=asyncio.Queue(),
+        )
+        feed._subscribers.add(sub)
+        started: list[bool] = []
+
+        def fake_start() -> None:
+            started.append(True)
+
+        monkeypatch.setattr(feed, "_start", fake_start)
+
+        class CleanDoneTask:
+            def cancelled(self) -> bool:
+                return False
+
+            def exception(self) -> BaseException | None:
+                return None
+
+        task: Any = CleanDoneTask()
+        feed._worker = task
+        feed._worker_finished(task)
+        assert feed._worker is None
+        assert started == [True]
+        await feed.close()

@@ -1,7 +1,11 @@
 import {
-  createStudyInstance, SOURCE_OPTIONS,
-  type IndicatorCategory, type IndicatorSpec, type InputDef, type StudyInstance,
+  createStudyInstance, normalizeHex, SOURCE_OPTIONS,
+  type IndicatorCategory, type IndicatorSpec, type InputDef, type LineStyleName, type SourceType, type StudyInstance,
 } from './types';
+
+const VALID_SOURCES = new Set<string>(SOURCE_OPTIONS.map(o => o.value));
+const VALID_LINE_STYLES = new Set<string>(['solid', 'dashed', 'dotted']);
+const VALID_WIDTHS = new Set<number>([1, 2, 3, 4]);
 
 const maTypeOptions = [
   { value: 'SMA', label: 'SMA' },
@@ -42,13 +46,14 @@ function oscSpec(
   bounds: [number, number], overMax: number, underMin: number,
   extraPlots: IndicatorSpec['plots'] = [],
   keywords: string[] = [],
+  thresholdBounds: { min: number; max: number; step: number } = { min: -500, max: 500, step: 1 },
 ): IndicatorSpec {
   return {
     id, name, shortName, englishName, category, pane: 'sub', format: 'oscillator', bounds,
     inputs: [
       ...inputs,
-      { key: 'upper', label: 'Üst eşik', type: 'number', default: upper, min: -500, max: 500, step: 1 },
-      { key: 'lower', label: 'Alt eşik', type: 'number', default: lower, min: -500, max: 500, step: 1 },
+      { key: 'upper', label: 'Üst eşik', type: 'number', default: upper, ...thresholdBounds },
+      { key: 'lower', label: 'Alt eşik', type: 'number', default: lower, ...thresholdBounds },
     ],
     plots: [{ key: 'value', label: plotLabel, kind: 'line', defaultColor: plotColor, defaultWidth: 2 }, ...extraPlots],
     levels: [
@@ -84,7 +89,13 @@ export const INDICATORS: IndicatorSpec[] = [
     { key: 'offset', label: 'Ofset', type: 'number', default: 0.85, min: 0, max: 1, step: 0.05 },
     { key: 'sigma', label: 'Sigma', type: 'number', default: 6, min: 0.1, max: 50, step: 0.5 },
   ], ['arnaud', 'legoux']),
-  maSpec('lsma', 'En Küçük Kareler Ortalaması (LSMA)', 'LSMA', 'Least Squares Moving Average', 25, '#f06292', [], ['linear regression', 'linreg']),
+  {
+    id: 'lsma', name: 'En Küçük Kareler Ortalaması (LSMA)', shortName: 'LSMA', englishName: 'Least Squares Moving Average',
+    category: 'ma', pane: 'main', format: 'price',
+    inputs: [lenInput(25, 'Uzunluk', 2), srcInput()],
+    plots: [{ key: 'value', label: 'LSMA', kind: 'line', defaultColor: '#f06292', defaultWidth: 2 }],
+    keywords: ['linear regression', 'linreg'],
+  },
 
   // ── 2. Trend ve Kanallar (6) ──
   {
@@ -260,7 +271,8 @@ export const INDICATORS: IndicatorSpec[] = [
   },
   oscSpec('bbp', 'Bollinger Bantları %B (BB %B)', 'BB %B', 'Bollinger Bands %B', 'volatility',
     [lenInput(20), srcInput(), { key: 'mult', label: 'StdSapma', type: 'number', default: 2, min: 0.1, max: 10, step: 0.1 }],
-    '#2962ff', '%B', 0, 0.5, 1, [-0.15, 1.15], 1.35, -0.35, [], ['bollinger percent']),
+    '#2962ff', '%B', 0, 0.5, 1, [-0.15, 1.15], 1.35, -0.35, [], ['bollinger percent'],
+    { min: -2, max: 3, step: 0.1 }),
   {
     id: 'atr', name: 'Ortalama Gerçek Aralık (ATR)', shortName: 'ATR', englishName: 'Average True Range',
     category: 'volatility', pane: 'sub', format: 'price',
@@ -281,12 +293,12 @@ export const INDICATORS: IndicatorSpec[] = [
   {
     id: 'hv', name: 'Tarihsel Oynaklık (HV)', shortName: 'HV', englishName: 'Historical Volatility',
     category: 'volatility', pane: 'sub', format: 'oscillator',
-    inputs: [lenInput(10)],
+    inputs: [lenInput(10, 'Uzunluk', 2)],
     plots: [{ key: 'value', label: 'HV %', kind: 'line', defaultColor: '#42a5f5', defaultWidth: 2 }],
     keywords: ['historical volatility'],
   },
   oscSpec('chop', 'Dalgalanma İndeksi (CHOP)', 'CHOP', 'Choppiness Index', 'volatility',
-    [lenInput(14)], '#2962ff', 'CHOP', 38.2, 50, 61.8, [20, 80], 85, 15, [], ['choppiness', 'yatay']),
+    [lenInput(14, 'Uzunluk', 2)], '#2962ff', 'CHOP', 38.2, 50, 61.8, [20, 80], 85, 15, [], ['choppiness', 'yatay']),
 
   // ── 4. Momentum ve Osilatörler (26) ──
   {
@@ -492,7 +504,7 @@ export const INDICATORS: IndicatorSpec[] = [
   {
     id: 'fisher', name: 'Fisher Dönüşümü (Fisher)', shortName: 'Fisher', englishName: 'Fisher Transform',
     category: 'momentum', pane: 'sub', format: 'oscillator',
-    inputs: [lenInput(9)],
+    inputs: [lenInput(9, 'Uzunluk', 2)],
     plots: [
       { key: 'value', label: 'Fisher', kind: 'line', defaultColor: '#2962ff', defaultWidth: 2 },
       { key: 'trigger', label: 'Tetik', kind: 'line', defaultColor: '#ff6d00', defaultWidth: 1 },
@@ -516,7 +528,7 @@ export const INDICATORS: IndicatorSpec[] = [
   {
     id: 'dpo', name: 'Trendden Arındırılmış Fiyat (DPO)', shortName: 'DPO', englishName: 'Detrended Price Oscillator',
     category: 'momentum', pane: 'sub', format: 'price',
-    inputs: [lenInput(21)],
+    inputs: [lenInput(21, 'Uzunluk', 2)],
     plots: [{ key: 'value', label: 'DPO', kind: 'line', defaultColor: '#26a69a', defaultWidth: 2 }],
     levels: [{ key: 'zero', label: 'Sıfır', defaultValue: 0, defaultColor: '#74859d80', defaultLineStyle: 'dotted', defaultVisible: true }],
     keywords: ['detrended price oscillator'],
@@ -564,8 +576,12 @@ export const INDICATORS: IndicatorSpec[] = [
       { key: 'signalLength', label: 'Sinyal uzunluğu', type: 'number', default: 5, min: 1, max: 100, step: 1 },
     ],
     plots: [
-      { key: 'value', label: 'SMI', kind: 'line', defaultColor: '#2962ff', defaultWidth: 2 },
-      { key: 'signal', label: 'Sinyal', kind: 'line', defaultColor: '#ff6d00', defaultWidth: 1 },
+      {
+        key: 'value', label: 'SMIO', kind: 'histogram', defaultColor: '#26a69a', defaultColor2: '#ef5350',
+        twoToneLabels: ['Yükselen', 'Düşen'],
+      },
+      { key: 'smi', label: 'SMI', kind: 'line', defaultColor: '#2962ff', defaultWidth: 2, defaultVisible: false },
+      { key: 'signal', label: 'Sinyal', kind: 'line', defaultColor: '#ff6d00', defaultWidth: 1, defaultVisible: false },
     ],
     levels: [{ key: 'zero', label: 'Sıfır', defaultValue: 0, defaultColor: '#74859d80', defaultLineStyle: 'dotted', defaultVisible: true }],
     keywords: ['smi ergodic'],
@@ -738,6 +754,33 @@ const LEGACY_PRESETS: Record<string, { type: string; inputs?: Record<string, num
   sma200: { type: 'sma', inputs: { length: 200 }, plotColors: { value: '#f4a261' } },
 };
 
+function sanitizeColor(value: unknown, fallback: string): string {
+  return typeof value === 'string' && value.trim() ? normalizeHex(value, fallback) : fallback;
+}
+
+function sanitizeLineStyle(value: unknown, fallback: LineStyleName): LineStyleName {
+  return typeof value === 'string' && VALID_LINE_STYLES.has(value) ? (value as LineStyleName) : fallback;
+}
+
+function sanitizeWidth(value: unknown, fallback: 1 | 2 | 3 | 4): 1 | 2 | 3 | 4 {
+  return typeof value === 'number' && VALID_WIDTHS.has(value) ? (value as 1 | 2 | 3 | 4) : fallback;
+}
+
+function sanitizeInputValue(def: InputDef, raw: unknown): number | string | boolean {
+  switch (def.type) {
+    case 'number':
+      return typeof raw === 'number' && Number.isFinite(raw)
+        ? Math.min(def.max, Math.max(def.min, raw))
+        : def.default;
+    case 'boolean':
+      return typeof raw === 'boolean' ? raw : def.default;
+    case 'source':
+      return typeof raw === 'string' && VALID_SOURCES.has(raw) ? (raw as SourceType) : def.default;
+    case 'select':
+      return typeof raw === 'string' && def.options.some(o => o.value === raw) ? raw : def.default;
+  }
+}
+
 export function normalizeStudies(raw: unknown): StudyInstance[] {
   if (!Array.isArray(raw)) return DEFAULT_STUDIES.map(item => structuredClone(item));
   const out: StudyInstance[] = [];
@@ -764,21 +807,43 @@ export function normalizeStudies(raw: unknown): StudyInstance[] {
       const inst = entry as StudyInstance;
       const spec = INDICATOR_MAP[inst.type];
       if (!spec) continue;
-      const base = createStudyInstance(spec, { id: spec.singleton ? spec.id : inst.id });
+      const rawId = typeof inst.id === 'string' && inst.id.trim() ? inst.id.trim().slice(0, 80) : undefined;
+      const base = createStudyInstance(spec, { id: spec.singleton ? spec.id : rawId });
       if (seenIds.has(base.id)) continue;
       seenIds.add(base.id);
 
       const mergedInputs = { ...base.inputs };
       if (inst.inputs && typeof inst.inputs === 'object') {
         for (const def of spec.inputs) {
-          if (def.key in inst.inputs) mergedInputs[def.key] = inst.inputs[def.key];
+          if (def.key in inst.inputs) {
+            mergedInputs[def.key] = sanitizeInputValue(def, inst.inputs[def.key]);
+          }
+        }
+        if (typeof mergedInputs.upper === 'number' && typeof mergedInputs.lower === 'number' && mergedInputs.lower > mergedInputs.upper) {
+          const upperDef = spec.inputs.find(d => d.key === 'upper');
+          const lowerDef = spec.inputs.find(d => d.key === 'lower');
+          mergedInputs.upper = upperDef?.type === 'number' ? upperDef.default : mergedInputs.upper;
+          mergedInputs.lower = lowerDef?.type === 'number' ? lowerDef.default : mergedInputs.lower;
         }
       }
 
       const mergedPlots = { ...base.plots };
       if (inst.plots && typeof inst.plots === 'object') {
         for (const p of spec.plots) {
-          if (inst.plots[p.key]) mergedPlots[p.key] = { ...base.plots[p.key], ...inst.plots[p.key] };
+          const candidate = inst.plots[p.key];
+          if (candidate && typeof candidate === 'object') {
+            const defPlot = base.plots[p.key];
+            mergedPlots[p.key] = {
+              visible: typeof candidate.visible === 'boolean' ? candidate.visible : defPlot.visible,
+              color: sanitizeColor(candidate.color, defPlot.color),
+              ...(defPlot.color2 ? { color2: sanitizeColor(candidate.color2, defPlot.color2) } : {}),
+              ...(defPlot.color3 ? { color3: sanitizeColor(candidate.color3, defPlot.color3) } : {}),
+              ...(defPlot.color4 ? { color4: sanitizeColor(candidate.color4, defPlot.color4) } : {}),
+              width: sanitizeWidth(candidate.width, defPlot.width),
+              lineStyle: sanitizeLineStyle(candidate.lineStyle, defPlot.lineStyle),
+              axisLabel: typeof candidate.axisLabel === 'boolean' ? candidate.axisLabel : defPlot.axisLabel,
+            };
+          }
         }
       }
 
@@ -786,11 +851,37 @@ export function normalizeStudies(raw: unknown): StudyInstance[] {
       if (base.levels && inst.levels && typeof inst.levels === 'object') {
         mergedLevels = { ...base.levels };
         for (const lvl of spec.levels ?? []) {
-          if (inst.levels[lvl.key]) mergedLevels[lvl.key] = { ...base.levels[lvl.key], ...inst.levels[lvl.key] };
+          const candidate = inst.levels[lvl.key];
+          if (candidate && typeof candidate === 'object') {
+            const defLvl = base.levels[lvl.key];
+            mergedLevels[lvl.key] = {
+              visible: typeof candidate.visible === 'boolean' ? candidate.visible : defLvl.visible,
+              color: sanitizeColor(candidate.color, defLvl.color),
+              lineStyle: sanitizeLineStyle(candidate.lineStyle, defLvl.lineStyle),
+            };
+          }
         }
       }
 
-      const mergedFill = base.fill && inst.fill ? { ...base.fill, ...inst.fill } : base.fill;
+      let mergedFill = base.fill;
+      if (base.fill && inst.fill && typeof inst.fill === 'object') {
+        const candidate = inst.fill;
+        const opacity = typeof candidate.opacity === 'number' && Number.isFinite(candidate.opacity)
+          ? Math.max(0, Math.min(1, candidate.opacity)) : base.fill.opacity;
+        const extremeOpacity = typeof candidate.extremeOpacity === 'number' && Number.isFinite(candidate.extremeOpacity)
+          ? Math.max(0, Math.min(1, candidate.extremeOpacity)) : base.fill.extremeOpacity;
+        mergedFill = {
+          visible: typeof candidate.visible === 'boolean' ? candidate.visible : base.fill.visible,
+          color: sanitizeColor(candidate.color, base.fill.color),
+          opacity,
+          ...(base.fill.bearishColor ? { bearishColor: sanitizeColor(candidate.bearishColor, base.fill.bearishColor) } : {}),
+          ...(base.fill.overColor ? { overColor: sanitizeColor(candidate.overColor, base.fill.overColor) } : {}),
+          ...(base.fill.underColor ? { underColor: sanitizeColor(candidate.underColor, base.fill.underColor) } : {}),
+          ...(base.fill.overLineColor ? { overLineColor: sanitizeColor(candidate.overLineColor, base.fill.overLineColor) } : {}),
+          ...(base.fill.underLineColor ? { underLineColor: sanitizeColor(candidate.underLineColor, base.fill.underLineColor) } : {}),
+          ...(extremeOpacity !== undefined ? { extremeOpacity } : {}),
+        };
+      }
 
       out.push({
         id: base.id,

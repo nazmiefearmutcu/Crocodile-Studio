@@ -20,7 +20,10 @@ export type OpenPosition = {
 };
 export type Metrics = {
   initialCapital: number; finalEquity: number; netReturnPct: number; benchmarkReturnPct: number; maxDrawdownPct: number;
-  closedTrades: number; winRatePct: number | null; profitFactor: number | null; fees: number; realizedPnl: number;
+  closedTrades: number; winRatePct: number | null; profitFactor: number | null;
+  avgWin?: number | null; avgLoss?: number | null; expectancy?: number | null; expectancyPct?: number | null;
+  maxConsecutiveLosses?: number; sharpeRatio?: number | null;
+  fees: number; realizedPnl: number;
   exposurePct: number; ambiguousBars: number; unavailableSignals: number;
 };
 export type StrategyRun = {

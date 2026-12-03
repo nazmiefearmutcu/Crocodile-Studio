@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Plus, Search, Settings, Star, Trash2, X } from 'lucide-react';
 import { useStored } from './data';
+import { ModalDialog } from './ModalDialog';
 import { INDICATORS, INDICATOR_MAP } from './indicators/catalog';
 import {
   CATEGORY_LABELS, createStudyInstance, formatInstanceCaption,
@@ -31,16 +32,11 @@ export function IndicatorPicker({
   onClear: () => void;
   close: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [query, setQuery] = useState('');
   const [tab, setTab] = useState<FilterTab>('all');
   const [favorites, setFavorites] = useStored<string[]>('favorite-studies', [
     'rsi', 'macd', 'bb', 'ema', 'supertrend', 'ichimoku', 'vwap',
   ]);
-
-  useEffect(() => {
-    dialog.current?.showModal();
-  }, []);
 
   function toggleFavorite(id: string) {
     setFavorites(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
@@ -71,14 +67,7 @@ export function IndicatorPicker({
     return INDICATORS.filter(spec => spec.category === id).length;
   };
 
-  return <dialog ref={dialog} onCancel={close} className="dialog indicator-picker-dialog" aria-label="Göstergeler"
-    onClick={event => {
-      const rect = event.currentTarget.getBoundingClientRect();
-      if (event.target === event.currentTarget &&
-        (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) {
-        close();
-      }
-    }}>
+  return <ModalDialog className="dialog indicator-picker-dialog" ariaLabel="Göstergeler" onClose={close}>
     <div className="dialog-title">
       <div>
         <h2>Göstergeler ve Strateji Araçları</h2>
@@ -168,7 +157,7 @@ export function IndicatorPicker({
         })}
       </div>
     </div>
-  </dialog>;
+  </ModalDialog>;
 }
 
 export { createStudyInstance };

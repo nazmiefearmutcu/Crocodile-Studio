@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AreaSeries, ColorType, LineStyle, createChart, type IChartApi, type ISeriesApi, type Time, type UTCTimestamp } from 'lightweight-charts';
+import { AreaSeries, LineStyle, createChart, type IChartApi, type ISeriesApi, type Time, type UTCTimestamp } from 'lightweight-charts';
 import { Activity, ArrowDownUp, BarChartHorizontal, Download, Grid3X3, Search } from 'lucide-react';
+import { baseChartOptions, CHART_COLORS } from './chart-theme';
 import { amount, download, intervalLabel, price, seconds, shortSymbol, timestamp, tone, useRequest, type Bar, type BarPage, type Interval, type Mode } from './data';
 import { LiveCandles, millisecondTime, useMarketFeed } from './live-feed';
-import { localChartTick } from './chart-time';
 import { flowPeriods, type FlowOptions } from './flow-options';
 
 type Level = { low: number; high: number };
@@ -53,8 +53,13 @@ function rollingFlow(
   const start = fullSession ? sorted[0].time : end - minutes * 60;
   const recent = fullSession ? sorted : sorted.filter(trade => trade.time >= start);
   if (!recent.length) return undefined;
-  const low = Math.min(...recent.map(trade => trade.price));
-  const high = Math.max(...recent.map(trade => trade.price));
+  let low = recent[0].price;
+  let high = recent[0].price;
+  for (let i = 1; i < recent.length; i++) {
+    const p = recent[i].price;
+    if (p < low) low = p;
+    if (p > high) high = p;
+  }
   const step = (high - low) / levelsCount;
   const levels = Array.from({ length: step ? levelsCount : 1 }, (_, index) => ({
     low: low + step * index, high: low + step * (index + 1),
@@ -98,8 +103,11 @@ function rollingFlow(
     tradeCount: recent.length, unknownSideCount, coverage: 'rolling', barSeconds, levels, bars: [...bars.values()] };
 }
 
+const binPriceFormat = new Intl.NumberFormat('tr-TR', { maximumSignificantDigits: 9 });
+const timeOfDayFormat = new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
 function binPrice(value: number) {
-  return new Intl.NumberFormat('tr-TR', { maximumSignificantDigits: 9 }).format(value);
+  return binPriceFormat.format(value);
 }
 
 function levelLabel(level: Level) {
@@ -107,7 +115,7 @@ function levelLabel(level: Level) {
 }
 
 function timeOfDay(epoch: number) {
-  return new Intl.DateTimeFormat('tr-TR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(epoch * 1000);
+  return timeOfDayFormat.format(epoch * 1000);
 }
 
 type DeltaPoint = Pick<FlowBar, 'time' | 'cumulativeDelta'>;
@@ -146,23 +154,25 @@ function DeltaChart({ bars, pickBar }: { bars: DeltaPoint[]; pickBar: (time: num
   const markPoints = bars.length <= 30;
   useEffect(() => {
     if (!host.current) return;
-    const chart = createChart(host.current, {
-      autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: '#101c2d' }, attributionLogo: false, textColor: '#9cadc2' },
-      grid: { horzLines: { color: '#25374d' }, vertLines: { color: '#25374d' } },
-      timeScale: { timeVisible: true, secondsVisible: false, borderColor: '#26394f', tickMarkFormatter: localChartTick },
-      rightPriceScale: { borderColor: '#26394f' },
-      localization: { locale: 'tr-TR', priceFormatter: amount, timeFormatter: (value: Time) => timestamp(Number(value)) },
-    });
+    const chart = createChart(host.current, baseChartOptions({
+      textColor: CHART_COLORS.mutedText,
+      horzGridColor: '#25374d',
+      crosshair: undefined,
+      timeScale: { secondsVisible: false },
+      localization: { priceFormatter: amount, timeFormatter: (value: Time) => timestamp(Number(value)) },
+    }));
     api.current = chart;
     plot.current = chart.addSeries(AreaSeries, {
       lineColor: '#9babff', topColor: '#9aa8f650', bottomColor: '#9aa8f604', lineWidth: 2,
-      pointMarkersVisible: markPoints, priceLineVisible: false, lastValueVisible: false,
+      pointMarkersVisible: true, priceLineVisible: false, lastValueVisible: false,
     });
     plot.current.createPriceLine({ price: 0, color: '#74859d88', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false });
     chart.subscribeClick(event => { if (typeof event.time === 'number') pickBar(event.time); });
     return () => { chart.remove(); api.current = null; plot.current = null; ready.current = false; };
-  }, [pickBar, markPoints]);
+  }, [pickBar]);
+  useEffect(() => {
+    plot.current?.applyOptions({ pointMarkersVisible: markPoints });
+  }, [markPoints]);
   useEffect(() => {
     plot.current?.setData(bars.map(bar => bar.cumulativeDelta === null
       ? { time: bar.time as UTCTimestamp }
@@ -180,6 +190,7 @@ function exportFlow(flow: Flow) {
   for (const bar of flow.bars) {
     for (const cell of bar.cells) {
       const level = flow.levels[cell.index];
+      if (!level) continue;
       lines.push([
         new Date(bar.time * 1000).toISOString(), level.low, level.high,
         cell.buy, cell.sell, cell.unknown, cell.trades, flow.coverage,
@@ -197,19 +208,47 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
   const period = flowPeriods.find(value => value.minutes === settings.periodMinutes) ?? flowPeriods[3];
   const step = seconds[period.interval];
   const count = period.minutes * 60 / step;
-  const candles = useRef<{ interval: Interval; updates: LiveCandles }>(null);
-  if (candles.current?.interval !== period.interval) candles.current = { interval: period.interval, updates: new LiveCandles() };
+  const candles = useRef<{ interval: Interval; updates: LiveCandles }>({ interval: period.interval, updates: new LiveCandles() });
   const candlesUrl = mode === 'live' && symbol
     ? `/api/bars?${new URLSearchParams({ mode, symbol, interval: period.interval, limit: String(count + 2) })}` : null;
   const series = useRequest<BarPage>(candlesUrl, 18000);
   const history = series.data?.bars ?? noBars;
   const recent = useRef(new Map<string, Trade>());
+  const [flowRevision, setFlowRevision] = useState(0);
+  const flowThrottle = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    if (flowThrottle.current !== undefined) window.clearTimeout(flowThrottle.current);
+  }, []);
+  useEffect(() => {
+    candles.current = { interval: period.interval, updates: new LiveCandles() };
+    recent.current.clear();
+    if (flowThrottle.current !== undefined) {
+      window.clearTimeout(flowThrottle.current);
+      flowThrottle.current = undefined;
+    }
+    setFlowRevision(revision => revision + 1);
+  }, [period.interval, mode, symbol]);
   const stream = useMarketFeed(mode === 'live' ? symbol || null : null, period.interval, events => {
-    candles.current?.updates.apply(events, period.interval, history.at(-1));
+    candles.current.updates.apply(events, period.interval, history.at(-1));
+    let dirty = false;
     for (const event of events) if (event.type === 'trade') {
       recent.current.set(event.id, { ...event, time: event.time / 1000 });
+      dirty = true;
     }
     while (recent.current.size > 8000) recent.current.delete(recent.current.keys().next().value!);
+    if (dirty && flowThrottle.current === undefined) {
+      flowThrottle.current = window.setTimeout(() => {
+        flowThrottle.current = undefined;
+        setFlowRevision(revision => revision + 1);
+      }, 250);
+    }
+  }, {
+    onDiscontinuity: () => {
+      candles.current.updates.reset();
+      recent.current.clear();
+      setFlowRevision(revision => revision + 1);
+      series.retry();
+    },
   });
   const seed = useRequest<{ trades: Trade[] }>(mode === 'live' && symbol ? `/api/orderflow?symbol=${encodeURIComponent(symbol)}` : null, 10000);
   const stockSeed = useRequest<{ source: string; sourceLabel?: string; trades: Trade[] }>(
@@ -217,7 +256,7 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
   );
   const archive = useRequest<Flow>(mode === 'lake' ? archiveUrl(symbol, settings, period.minutes, period.interval) : null);
   const rolling = useMemo(() => rollingFlow(symbol, seed.data?.trades ?? [], recent.current, period.minutes, settings.levels, step),
-    [symbol, seed.data, period.minutes, settings.levels, step, stream.events]);
+    [symbol, seed.data, period.minutes, settings.levels, step, flowRevision]);
   const stockFlow = useMemo(
     () => mode === 'stock'
       ? rollingFlow(symbol, stockSeed.data?.trades ?? [], noTrades, period.minutes, settings.levels, step, 'stock', stockSeed.data?.source ?? 'yahoo_chart', true)
@@ -226,7 +265,7 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
   );
   const data = mode === 'live' ? rolling : mode === 'stock' ? stockFlow : archive.data;
   const cumulative = useMemo(() => mode === 'live' && candleDelta(history, candles.current!.updates.tail(history.at(-1)), count, step),
-    [mode, history, count, step, stream.events]);
+    [mode, history, count, step, flowRevision]);
   const deltaBars = mode === 'live' ? (cumulative || undefined)?.bars : data?.bars;
   const displayedDelta = deltaBars?.find(item => item.time === selected)?.cumulativeDelta
     ?? deltaBars?.filter(item => item.cumulativeDelta !== null).at(-1)?.cumulativeDelta;
@@ -241,6 +280,7 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
     for (const item of data?.bars ?? []) {
       for (const cell of item.cells) {
         const row = rows[cell.index];
+        if (!row) continue;
         row.buy += cell.buy;
         row.sell += cell.sell;
         row.unknown += cell.unknown;
@@ -253,10 +293,20 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
   const totals = summary.reduce((total, cell) => ({
     buy: total.buy + cell.buy, sell: total.sell + cell.sell, unknown: total.unknown + cell.unknown,
   }), { buy: 0, sell: 0, unknown: 0 });
-  const maxValue = Math.max(1e-12, ...summary.map(row => view === 'tpo' ? row.timeSlots : row.buy + row.sell + row.unknown));
+  let maxValue = 1e-12;
+  for (const row of summary) {
+    const v = view === 'tpo' ? row.timeSlots : row.buy + row.sell + row.unknown;
+    if (v > maxValue) maxValue = v;
+  }
   const bars = data?.bars.slice(-24) ?? [];
   const tapeMap = bars.map(item => new Map(item.cells.map(cell => [cell.index, cell])));
-  const maxDelta = Math.max(1e-12, ...bars.flatMap(item => item.cells.map(cell => Math.abs(cell.buy - cell.sell))));
+  let maxDelta = 1e-12;
+  for (const item of bars) {
+    for (const cell of item.cells) {
+      const d = Math.abs(cell.buy - cell.sell);
+      if (d > maxDelta) maxDelta = d;
+    }
+  }
 
   return <section className="analysis-page flow-lab">
     <div className="page-title">

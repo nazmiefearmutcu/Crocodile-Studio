@@ -7,17 +7,42 @@ import asyncio
 import hashlib
 import json
 import math
+import sqlite3
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-if __package__:
+import duckdb
+
+if TYPE_CHECKING:
     from .alert_service import SECONDS, _lake_bounds
     from .backtest import BacktestSettings, parse_settings, simulate
     from .market import WARMUP, ApiError, JsonObject, MarketData, _indicators, _spot_pair, lake_bars
 else:
-    from alert_service import SECONDS, _lake_bounds
-    from backtest import BacktestSettings, parse_settings, simulate
-    from market import WARMUP, ApiError, JsonObject, MarketData, _indicators, _spot_pair, lake_bars
+    if __package__:
+        from .alert_service import SECONDS, _lake_bounds
+        from .backtest import BacktestSettings, parse_settings, simulate
+        from .market import (
+            WARMUP,
+            ApiError,
+            JsonObject,
+            MarketData,
+            _indicators,
+            _spot_pair,
+            lake_bars,
+        )
+    else:
+        from alert_service import SECONDS, _lake_bounds
+        from backtest import BacktestSettings, parse_settings, simulate
+        from market import (
+            WARMUP,
+            ApiError,
+            JsonObject,
+            MarketData,
+            _indicators,
+            _spot_pair,
+            lake_bars,
+        )
 
 MAX_TEST_BARS = 15000
 SPOT_PAGE = 800
@@ -35,7 +60,7 @@ class TestWindow:
 
     @property
     def step(self) -> int:
-        return SECONDS[self.interval]
+        return int(SECONDS[self.interval])
 
     @property
     def slots(self) -> int:
@@ -89,7 +114,8 @@ async def _spot_history(market: MarketData, window: TestWindow) -> JsonObject:
             raise ApiError(502, "invalid_history", "Sağlayıcının geçmiş sayfası ilerlemedi.")
         bar_by_time.update((row["time"], row) for row in batch)
         before = batch[0]["time"]
-        if before <= warmup_start:
+        prior_count = sum(1 for t in bar_by_time if t < window.start)
+        if prior_count >= WARMUP or (window.mode == "live" and before <= warmup_start):
             break
     else:
         raise ApiError(
@@ -181,6 +207,18 @@ def _evaluate(
         else:
             bars = warmup + visible
         expect = _market_slots(window, start, end)
+        kind = page.get("kind")
+        is_equity = kind in ("equity", "etf", "index") or (window.mode == "stock" and kind is None)
+        _, _, mic = window.symbol.rpartition("@")
+        session_hours = {"XIST": 8.0, "XLON": 8.5, "XJPX": 5.0}.get(mic.upper(), 6.5)
+        if window.interval == "1w":
+            periods_per_year = 52.0
+        elif window.interval == "1d":
+            periods_per_year = 252.0 if is_equity else 365.0
+        else:
+            periods_per_year = (
+                (252.0 * session_hours * 3600.0) if is_equity else (365.0 * 86400.0)
+            ) / window.step
         runs.append(
             {
                 "label": name,
@@ -196,6 +234,7 @@ def _evaluate(
                     start,
                     end,
                     expected_step=window.step if window.mode == "live" else None,
+                    periods_per_year=periods_per_year,
                 ),
             }
         )
@@ -226,7 +265,7 @@ async def run_strategy(market: MarketData, body: object) -> JsonObject:
 
     def eligible(bar: JsonObject, symbol: JsonObject) -> bool:
         opened, closed = _lake_bounds(bar, {**symbol, "symbol": window.symbol}, window.step)
-        return opened < closed <= min(window.end, now, bar["sampledAt"])
+        return bool(opened < closed <= min(window.end, now, bar["sampledAt"]))
 
     try:
         async with asyncio.timeout(40):
@@ -245,3 +284,5 @@ async def run_strategy(market: MarketData, body: object) -> JsonObject:
             return await asyncio.to_thread(_evaluate, page, window, settings, now)
     except TimeoutError as exc:
         raise ApiError(504, "test_timeout", "Geçmiş sorgusu zaman aşımına uğradı.") from exc
+    except (duckdb.Error, sqlite3.Error, OSError) as exc:
+        raise ApiError(503, "archive_unavailable", "Arşiv veritabanı şu anda okunamıyor.") from exc

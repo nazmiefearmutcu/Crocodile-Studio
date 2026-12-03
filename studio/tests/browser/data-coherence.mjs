@@ -1,8 +1,74 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
+import { extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
-const url = process.env.STUDIO_ORIGIN ?? 'http://127.0.0.1:8804/';
-const browser = await chromium.launch({ channel: process.env.STUDIO_BROWSER ?? 'msedge', headless: true });
+const studioDir = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const distDir = join(studioDir, 'dist');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+async function startStaticServer() {
+  const server = createServer(async (req, res) => {
+    const reqPath = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
+    let filePath = resolve(distDir, rel);
+    if (!filePath.startsWith(distDir)) {
+      res.writeHead(403).end();
+      return;
+    }
+    try {
+      const info = await stat(filePath);
+      if (!info.isFile()) filePath = join(distDir, 'index.html');
+    } catch {
+      filePath = join(distDir, 'index.html');
+    }
+    try {
+      const body = await readFile(filePath);
+      const mime = MIME_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': mime });
+      res.end(body);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  return { server, origin: `http://127.0.0.1:${address.port}/` };
+}
+
+async function launchBrowser() {
+  if (process.env.STUDIO_BROWSER) {
+    return await chromium.launch({ channel: process.env.STUDIO_BROWSER, headless: true });
+  }
+  const attempts = [undefined, 'msedge', 'chrome'];
+  let lastError;
+  for (const channel of attempts) {
+    try {
+      return await chromium.launch({ ...(channel ? { channel } : {}), headless: true });
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+const hosted = process.env.STUDIO_ORIGIN ? null : await startStaticServer();
+const url = process.env.STUDIO_ORIGIN ?? hosted.origin;
+const browser = await launchBrowser();
 const errors = [];
 const now = Math.floor(Date.now() / 1000);
 const day = Math.floor(now / 86400) * 86400;
@@ -19,7 +85,13 @@ const candleText = (page, value) => page.locator('.chart-legend').getByText(`K $
 async function workspace(mode, symbol, interval) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(10000);
-  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', msg => {
+    if (msg.type() === 'error') console.error('CONSOLE:', msg.text());
+  });
+  page.on('pageerror', error => {
+    console.error('PAGEERROR:', error);
+    errors.push(error.message);
+  });
   await page.addInitScript(({ mode, symbol, interval }) => {
     const prefix = 'crocodile.studio.v1.';
     localStorage.setItem(`${prefix}mode`, JSON.stringify(mode));
@@ -27,9 +99,9 @@ async function workspace(mode, symbol, interval) {
     localStorage.setItem(`${prefix}${mode}-slots`, JSON.stringify([{ symbol, interval }]));
     localStorage.setItem(`${prefix}studies`, '[]');
   }, { mode, symbol, interval });
-  await page.route('**/api/health', route => route.fulfill({ json: { engine: 'Crocodile', equityLive: 'iex', lake: false } }));
+  await page.route('**/api/health', route => route.fulfill({ json: { engine: 'Crocodile', version: '0.6.0', equityLive: 'iex', lake: false } }));
   await page.route('**/api/overview', route => route.fulfill({ json: { rows: [], observedAt: now } }));
-  await page.route('**/api/alerts', route => route.fulfill({ json: { rules: [], events: [] } }));
+  await page.route('**/api/alerts', route => route.fulfill({ json: { rules: [], events: [], monitor: { lastCycleAt: now } } }));
   return page;
 }
 
@@ -120,10 +192,118 @@ async function spotRecovery() {
   }
 }
 
+async function corruptStorageAndLayout() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(10000);
+  page.on('console', msg => {
+    if (msg.type() === 'error') console.error('CONSOLE:', msg.text());
+  });
+  page.on('pageerror', error => {
+    console.error('PAGEERROR:', error);
+    errors.push(error.message);
+  });
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('seeded-corrupt')) return;
+    sessionStorage.setItem('seeded-corrupt', '1');
+    const prefix = 'crocodile.studio.v1.';
+    localStorage.setItem(`${prefix}mode`, '"live"');
+    localStorage.setItem(`${prefix}layout`, '999');
+    localStorage.setItem(`${prefix}live-slots`, JSON.stringify([{ symbol: 'binance:BTCUSDT', interval: '1h' }]));
+    localStorage.setItem(`${prefix}studies`, '[{"bad":true}]');
+    localStorage.setItem(`${prefix}chart-type`, '"invalid-type"');
+    localStorage.setItem(`${prefix}flow-settings`, '{not-valid-json');
+    localStorage.setItem(`${prefix}drawings`, '{"bad":1}');
+  });
+  await page.route('**/api/health', route => route.fulfill({ json: { engine: 'Crocodile', version: '0.6.0', equityLive: null, lake: false } }));
+  await page.route('**/api/overview', route => route.fulfill({ json: { rows: [], observedAt: now } }));
+  await page.route('**/api/alerts', route => route.fulfill({ json: { rules: [], events: [], monitor: { lastCycleAt: now } } }));
+  await page.routeWebSocket('**/api/stream?**', () => {});
+  await page.route('**/api/bars?**', route => {
+    const past = Array.from({ length: 40 }, (_, index) => bar(minute - (40 - index) * 3600, 50000 + index * 10));
+    return route.fulfill({ json: { symbol: 'binance:BTCUSDT', label: 'BTC/USDT', mode: 'live', interval: '1h',
+      source: 'binance', feed: feed(binance, 'poll'), observedAt: now, bars: past } });
+  });
+  try {
+    await page.goto(url);
+    assert.equal(await page.locator('.workspace-pane').count(), 1);
+    const layoutSelect = page.getByLabel('Grafik sayısı');
+    assert.equal(await layoutSelect.inputValue(), '1');
+    await layoutSelect.selectOption('2');
+    await page.waitForFunction(() => document.querySelectorAll('.workspace-pane').length === 2);
+    await layoutSelect.selectOption('1');
+    await page.waitForFunction(() => document.querySelectorAll('.workspace-pane').length === 1);
+    await page.reload();
+    assert.equal(await page.getByLabel('Grafik sayısı').inputValue(), '1');
+    console.log('PASS Corrupt storage falls back cleanly and layout changes persist');
+  } finally {
+    await page.close();
+  }
+}
+
+async function indicatorSettingsAndModalFlow() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(10000);
+  page.on('console', msg => {
+    if (msg.type() === 'error') console.error('CONSOLE:', msg.text());
+  });
+  page.on('pageerror', error => {
+    console.error('PAGEERROR:', error);
+    errors.push(error.message);
+  });
+  await page.addInitScript(() => {
+    const prefix = 'crocodile.studio.v1.';
+    localStorage.setItem(`${prefix}mode`, '"live"');
+    localStorage.setItem(`${prefix}layout`, '1');
+    localStorage.setItem(`${prefix}live-slots`, JSON.stringify([{ symbol: 'binance:BTCUSDT', interval: '1h' }]));
+    localStorage.removeItem(`${prefix}studies`);
+  });
+  await page.route('**/api/health', route => route.fulfill({ json: { engine: 'Crocodile', version: '0.6.0', equityLive: null, lake: false } }));
+  await page.route('**/api/overview', route => route.fulfill({ json: { rows: [], observedAt: now } }));
+  await page.route('**/api/alerts', route => route.fulfill({ json: { rules: [], events: [], monitor: { lastCycleAt: now } } }));
+  await page.routeWebSocket('**/api/stream?**', () => {});
+  await page.route('**/api/bars?**', route => {
+    const past = Array.from({ length: 45 }, (_, index) => bar(minute - (45 - index) * 3600, 60000 + index * 20));
+    return route.fulfill({ json: { symbol: 'binance:BTCUSDT', label: 'BTC/USDT', mode: 'live', interval: '1h',
+      source: 'binance', feed: feed(binance, 'poll'), observedAt: now, bars: past } });
+  });
+  try {
+    await page.goto(url);
+    await page.getByRole('button', { name: 'Göstergeler' }).click();
+    const pickerDialog = page.locator('dialog[open]');
+    await pickerDialog.waitFor();
+    await pickerDialog.getByRole('button', { name: 'Varsayılan' }).click();
+    await pickerDialog.getByRole('button', { name: 'RSI ayarları' }).click();
+    await page.getByRole('tablist').waitFor();
+    await page.getByRole('tabpanel').waitFor();
+    const numInput = page.locator('dialog[open] input[type="number"]').first();
+    await numInput.fill('');
+    assert.equal(await numInput.inputValue(), '');
+    await numInput.fill('21');
+    assert.equal(await numInput.inputValue(), '21');
+    await page.getByRole('button', { name: 'Tamam' }).click();
+    await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+
+    const settingsBtn = page.getByRole('button', { name: 'Ayarlar', exact: true });
+    await settingsBtn.focus();
+    await settingsBtn.click();
+    await page.locator('dialog[open]').waitFor();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+    const restoredFocus = await page.evaluate(() => document.activeElement?.getAttribute('aria-label'));
+    assert.equal(restoredFocus, 'Ayarlar');
+    console.log('PASS IndicatorSettings ARIA tabs/free numeric input and modal Escape focus restore work');
+  } finally {
+    await page.close();
+  }
+}
+
 try {
   await stockIsolation();
   await spotRecovery();
+  await corruptStorageAndLayout();
+  await indicatorSettingsAndModalFlow();
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();
+  if (hosted) await new Promise(resolveClose => hosted.server.close(resolveClose));
 }
