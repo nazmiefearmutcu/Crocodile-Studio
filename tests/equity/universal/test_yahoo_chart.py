@@ -663,6 +663,46 @@ def test_1h_is_requested_as_60m() -> None:
     assert {bar.interval for bar in _bars(parse)} == {"1h"}
 
 
+def test_1w_is_requested_as_1wk_and_rebased_to_week_monday() -> None:
+    """Yahoo's 1wk granularity is parsed as canonical 1w, Monday-anchored, and split-adjusted."""
+    assert yc.YAHOO_INTERVAL["1w"] == "1wk"
+    payload = _decode("THYAO_5m_synthetic.json")
+    chart = _chart(payload)
+    chart["meta"]["dataGranularity"] = "1wk"
+    # Mon 2026-11-16 09:30 UTC, Mon 2026-11-23 09:30 UTC, Thu 2026-11-26 12:00 UTC (trailing dup),
+    # and Mon 2026-11-30 09:30 UTC (after through_session=2026-11-23 -> dropped_incomplete).
+    t1 = int(datetime(2026, 11, 16, 9, 30, tzinfo=UTC).timestamp())
+    t2 = int(datetime(2026, 11, 23, 9, 30, tzinfo=UTC).timestamp())
+    t2_dup = int(datetime(2026, 11, 26, 12, 0, tzinfo=UTC).timestamp())
+    t3 = int(datetime(2026, 11, 30, 9, 30, tzinfo=UTC).timestamp())
+    chart["timestamp"] = [t1, t2, t2_dup, t3]
+    chart["indicators"]["quote"][0] = {
+        "open": [10.0, 20.0, 21.0, 30.0],
+        "high": [12.0, 22.0, 23.0, 32.0],
+        "low": [9.0, 19.0, 20.0, 29.0],
+        "close": [11.0, 21.0, 22.5, 31.0],
+        "volume": [100, 200, 250, 300],
+    }
+    parse = yc.parse_chart(
+        payload,
+        _intraday_listing(),
+        interval="1w",
+        captured_at_ns=(t3 + 60) * 1_000_000_000,
+        through_session=date(2026, 11, 23),
+    )
+    bars = _bars(parse)
+    assert len(bars) == 2
+    assert parse.dropped_duplicate_dates == 1
+    assert parse.dropped_incomplete == 1
+    assert [bar.interval for bar in bars] == ["1w", "1w"]
+    assert [bar.source_ts for bar in bars] == [
+        yc.daily_bar_ts_ns(date(2026, 11, 16)),
+        yc.daily_bar_ts_ns(date(2026, 11, 23)),
+    ]
+    assert bars[1].close == 22.5
+    assert all(bar.adjustment == yc.YAHOO_CHART_ADJUSTMENT for bar in bars)
+
+
 # --- Step 9: client (offline: an injected fetcher and a recording bucket) ---------------
 
 NS = 1_000_000_000
@@ -1047,9 +1087,7 @@ def test_backfill_yields_bars_and_events_from_one_request(network_forbidden: Non
     """Recorded THYAO 5d payload plus a synthetic dividend block: one request, both channels."""
     payload = _decode("THYAO.IS_5d_1d.json")
     payload["chart"]["result"][0]["events"] = _decode("THYAO_events_synthetic.json")["events"]
-    provider, fake = _provider(
-        _response(200, msgspec.json.encode(payload)), symbols=["THYAO@XIST"]
-    )
+    provider, fake = _provider(_response(200, msgspec.json.encode(payload)), symbols=["THYAO@XIST"])
     start = daily_bar_ts_ns(date(2026, 11, 1))
     end = daily_bar_ts_ns(date(2026, 11, 7))
     records = asyncio.run(_collect(provider.backfill("corp_action", "THYAO@XIST", start, end)))

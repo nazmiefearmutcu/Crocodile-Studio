@@ -1,19 +1,17 @@
-# Crocodile Studio 0.16.0
+# Crocodile Studio 0.17.0
 
 Crocodile Engine (`0.6.0`) üzerinde çalışan, Edge WebView2 tabanlı yerel Windows masaüstü finansal grafik, piyasa tarama, emir akışı, teknik alarm ve strateji geri test (backtest) uygulaması.
 
 ## Öne çıkan özellikler
 
-- **Gerçek Masaüstü Uygulaması:** Harici web tarayıcısı veya terminal penceresi açmadan doğrudan kendi bağımsız masaüstü penceresinde çalışır.
-- **Gerçek zamanlı veri akışı:** Kripto paralar için Binance WebSocket, hisseler ve BIST için düşük gecikmeli Yahoo Finance / Alpaca streaming + anlık bar birleştirme.
-- **63 teknik gösterge ve çizim aracı:** EMA, SMA, RSI, MACD, Bollinger, VWAP, Supertrend, Ichimoku ve 31 etkileşimli grafik çizim aracı.
-- **Piyasa tarayıcı & Emir akışı:** Tek ekranda kripto ve hisse senetleri, hacim/fiyat değişimleri, derinlik, emir akışı ve kümülatif delta analizi.
-- **Alarmlar & Strateji testi:** Teknik indikatör koşullarına bağlı kalıcı alarmlar (`alerts.sqlite3`) ve geçmiş veri üzerinde backtest çalıştırıcısı.
-- **Genişletilmiş seans & anlık fiyat tutarlılığı:** 1m ve 1d gibi tüm periyotlarda güncel canlı fiyat, açılış öncesi/kapanış sonrası ve gece seansı verileri.
+- **Tam Geçmiş ve Hızlı Hisse CVD:** Hisse senetlerinde halka arz tarihine kadar paralel tam geçmiş yükleme (1970 öncesi endeksler dahil), gzip yanıt sıkıştırması ve tüm zaman dilimlerinde tam geçmiş hisse kümülatif delta (`CVD`) analizi.
+- **Karma Çoklu Grafik, Toplu Kontrol ve Sürükle-Bırak:** Tek workspace'te kripto ve hisse/BIST paritelerini yan yana açma, sabit izleme listesinden sürükle-bırak ile sembol yerleştirme, toplu zaman dilimi/akış çubuğu ve yükseliş/düşüş yönlü yeşil-kırmızı grafik çerçeveleri.
+- **18 Grafik Türü, Ortak Çizim Çubuğu ve Seans Kutucukları:** 18 farklı mum/çubuk/çizgi/fiyat bazlı grafik türü, sağ fiyat ekseninde tekerlekle dikey yakınlaştırma, sağ tık menüsü, tam renk özelleştirmesi, tek tıkla Uzun/Kısa pozisyon & yön duyarlı yüzdelik cetvel ve güncel/sonraki seans açılış-kapanış kutucukları.
+- **Kategorili Sembol Arama ve Gerçek Masaüstü Uygulaması:** Anında klavye odaklı, hacme göre sıralı kategorili sembol seçici ve SVG sembol rozetleriyle Edge WebView2 üzerinde bağımsız Windows masaüstü deneyimi (`%LOCALAPPDATA%\Crocodile Studio`).
 
 ## Windows Masaüstü `.exe` ile Çalıştırma
 
-GitHub Releases sayfasından `Crocodile-Studio-0.16.0-win64.exe` dosyasını indirip doğrudan çift tıklayabilirsiniz:
+GitHub Releases sayfasından `Crocodile-Studio-0.17.0-win64.exe` dosyasını indirip doğrudan çift tıklayabilirsiniz:
 
 - Harici Python, Node.js veya kurulum gerektirmez (Windows yerleşik Microsoft Edge WebView2 çalışma zamanını kullanır).
 - Durum, log (`studio.log`), alarm veritabanı (`alerts.sqlite3`), WebView2 profili ve kullanıcı verileri `%LOCALAPPDATA%\Crocodile Studio` altında saklanır.
@@ -79,7 +77,7 @@ uv run --no-dev python studio/tools/smoke_release.py "$env:TEMP\studio-release.z
 uv run python studio/tools/build_exe.py
 ```
 
-`.exe` çıktısı ve SHA-256 özeti `dist/studio/Crocodile-Studio-0.16.0-win64.exe` ve `dist/studio/SHA256SUMS.txt` yollarında üretilir (`--output-dir` veya `STUDIO_OUTPUT_DIR` ile değiştirilebilir).
+`.exe` çıktısı ve SHA-256 özeti `dist/studio/Crocodile-Studio-0.17.0-win64.exe` ve `dist/studio/SHA256SUMS.txt` yollarında üretilir (`--output-dir` veya `STUDIO_OUTPUT_DIR` ile değiştirilebilir).
 
 ## Atıflar ve Üçüncü Parti Lisanslar
 

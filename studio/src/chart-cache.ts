@@ -1,7 +1,7 @@
 import type { BarPage } from './data';
 
 type Snapshot = { page: BarPage; updated: number; fullAt: number };
-const RECENT_LIMIT = 24;
+const RECENT_LIMIT = 12;
 const DISK_MAX_AGE = 24 * 60 * 60 * 1000;
 const memory = new Map<string, Snapshot>();
 const requests = new Map<string, Promise<BarPage>>();

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import sys
 import time
@@ -67,7 +68,7 @@ def test_background_server_starts_serves_health_and_stops(tmp_path: Path) -> Non
         with urllib.request.urlopen(url, timeout=3) as r:
             assert r.status == 200
             body = r.read().decode("utf-8")
-            assert '"engine": "Crocodile"' in body
+            assert json.loads(body)["engine"] == "Crocodile"
     finally:
         backend.stop(timeout=5.0)
         # Idempotent stop after shutdown should not raise

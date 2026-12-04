@@ -113,6 +113,16 @@ async function stockIsolation() {
     await page.route('**/api/quote?**', route => route.fulfill({ json: {
       symbol: 'NVDA', source: 'yahoo_chart', feed: yahoo, price: 166.25, time: minute + 5,
       observedAt: minute + 6, sessionStart: day, sessionEnd: day + 86400,
+      sessionSchedule: {
+        timeZone: 'America/New_York',
+        venue: 'XNAS',
+        hasExtended: true,
+        windows: [
+          { session: 'pre', start: minute - 1800, end: minute + 1800 },
+          { session: 'regular', start: minute + 1800, end: minute + 25200 },
+          { session: 'regular', start: minute + 90000, end: minute + 113400 },
+        ],
+      },
     } }));
     await page.route('**/api/bars?**', route => {
       const query = new URL(route.request().url()).searchParams;
@@ -133,6 +143,23 @@ async function stockIsolation() {
     await page.goto(url);
     await quoteText(page, 166.25);
     await candleText(page, 166.25);
+    const strip = page.locator('.session-strip');
+    await strip.waitFor();
+    const curPill = strip.locator('.session-pill-current');
+    const nxtPill = strip.locator('.session-pill-next');
+    assert.match(await curPill.textContent(), /Açılış öncesi.*Kapanış/);
+    assert.match(await nxtPill.textContent(), /Sonraki.*Normal seans.*Açılış.*Kapanış/);
+    const noOverflow = await page.evaluate(() => {
+      const head = document.querySelector('.instrument-head');
+      const s = document.querySelector('.session-strip');
+      return !!head && !!s && head.scrollWidth <= head.clientWidth && s.scrollWidth <= s.clientWidth;
+    });
+    assert.ok(noOverflow, 'Header and session strip must fit without horizontal overflow');
+    await page.locator('.extended-toggle').click();
+    await page.waitForFunction(() => document.querySelector('.session-pill-current')?.textContent?.includes('Piyasa kapalı'));
+    assert.match(await nxtPill.textContent(), /Sonraki.*Normal seans.*Açılış.*Kapanış/);
+    await page.locator('.extended-toggle').click();
+    await page.waitForFunction(() => document.querySelector('.session-pill-current')?.textContent?.includes('Açılış öncesi'));
     assert.ok(socket, 'Alpaca socket should be available in fixture');
     socket.send(JSON.stringify({ type: 'execution', id: 'e1', feed: iex, price: 201, time: (minute + 10) * 1000, receivedAt: Date.now() }));
     await page.getByRole('button', { name: 'Canlı fiyat çizgisi' }).click();
@@ -297,11 +324,179 @@ async function indicatorSettingsAndModalFlow() {
   }
 }
 
+async function fullHistoryAndPre1970Coherence() {
+  const page = await workspace('stock', 'NVDA', '1d');
+  try {
+    let sawFull = false;
+    const nvdaBirth = Math.floor(Date.UTC(1999, 0, 22) / 1000);
+    const nvdaBars = Array.from({ length: 2400 }, (_, idx) => bar(nvdaBirth + idx * 86400, 10 + idx * 0.05));
+    await page.routeWebSocket('**/api/stream?**', () => {});
+    await page.route('**/api/quote?**', route => route.fulfill({ json: {
+      symbol: 'NVDA', source: 'yahoo_chart', feed: yahoo, price: 130.0, time: minute + 5,
+      observedAt: minute + 6, sessionStart: day, sessionEnd: day + 86400,
+    } }));
+    await page.route('**/api/bars?**', route => {
+      const query = new URL(route.request().url()).searchParams;
+      if (query.get('full') === '1') sawFull = true;
+      return route.fulfill({ json: {
+        symbol: 'NVDA', label: 'NVDA', mode: 'stock', interval: '1d', source: 'yahoo_chart',
+        feed: { ...yahoo, adjustment: 'split_adjusted' }, observedAt: minute + 6,
+        supportedIntervals: ['1m', '5m', '15m', '30m', '1h', '1d', '1w'],
+        complete: true,
+        bars: query.has('before') ? [] : nvdaBars,
+      } });
+    });
+    await page.goto(url);
+    await page.getByText('İlk bar 22.01.1999', { exact: true }).waitFor();
+    await page.getByText('Kaynağın ilk barına ulaşıldı', { exact: true }).waitFor();
+    assert.ok(sawFull, 'Stock 1d must request full=1');
+    assert.match(await page.locator('.pane-status').textContent(), /2,4\s*B\s*bar|2\.400\s*bar/);
+    await page.getByRole('button', { name: 'Tüm geçmişi sığdır' }).click();
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+
+    // Pre-1970 timestamps render cleanly in lightweight-charts
+    const pagePre = await workspace('stock', 'yahoo_chart:^GSPC', '1d');
+    try {
+      const gspcBirth = Math.floor(Date.UTC(1927, 11, 30) / 1000);
+      const preBars = Array.from({ length: 32 }, (_, idx) => bar(gspcBirth + idx * 86400, 17.66 + idx * 0.1));
+      await pagePre.routeWebSocket('**/api/stream?**', () => {});
+      await pagePre.route('**/api/quote?**', route => route.fulfill({ status: 404, json: { error: { code: 'quote_unavailable', message: 'none' } } }));
+      await pagePre.route('**/api/bars?**', route => route.fulfill({ json: {
+        symbol: 'yahoo_chart:^GSPC', label: 'SPX', mode: 'stock', interval: '1d', source: 'yahoo_chart',
+        feed: { ...yahoo, adjustment: 'unknown' }, observedAt: minute + 6,
+        supportedIntervals: ['1m', '5m', '15m', '30m', '1h', '1d', '1w'],
+        complete: true,
+        bars: preBars,
+      } }));
+      await pagePre.goto(url);
+      await pagePre.getByText('İlk bar 30.12.1927', { exact: true }).waitFor();
+    } finally {
+      await pagePre.close();
+    }
+    console.log('PASS Full history (>2400 bars back to 1999), fitContent, and pre-1970 (1927) render cleanly');
+  } finally {
+    await page.close();
+  }
+}
+
+async function mixedWorkspaceSymbolDialogAndDrawingFlow() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(10000);
+  page.on('console', msg => {
+    if (msg.type() === 'error') console.error('CONSOLE:', msg.text());
+  });
+  page.on('pageerror', error => {
+    console.error('PAGEERROR:', error);
+    errors.push(error.message);
+  });
+  await page.addInitScript(() => {
+    const prefix = 'crocodile.studio.v1.';
+    localStorage.setItem(`${prefix}layout`, '2');
+    localStorage.setItem(`${prefix}slots`, JSON.stringify([
+      { symbol: 'NVDA', interval: '1d', mode: 'stock' },
+      { symbol: 'binance:BTCUSDT', interval: '1h', mode: 'live' },
+    ]));
+    localStorage.setItem(`${prefix}studies`, '[]');
+  });
+  await page.route('**/api/health', route => route.fulfill({ json: { engine: 'Crocodile', version: '0.6.0', equityLive: 'iex', lake: false } }));
+  await page.route('**/api/overview', route => route.fulfill({ json: {
+    rows: [{ id: 'binance:BTCUSDT', label: 'BTC/USDT', exchange: 'Binance Spot', kind: 'spot', currency: 'USDT', price: 95000, change: 2.5, high: 96000, low: 93000, volume: 12000, quoteVolume: 1_100_000_000 }],
+    observedAt: now,
+  } }));
+  await page.route('**/api/symbols?**', route => {
+    const m = new URL(route.request().url()).searchParams.get('mode');
+    return route.fulfill({ json: { symbols: m === 'live'
+      ? [{ id: 'binance:BTCUSDT', label: 'BTC/USDT', exchange: 'Binance Spot', kind: 'spot', currency: 'USDT', name: 'Bitcoin' }]
+      : [{ id: 'NVDA', label: 'NVDA', exchange: 'NASDAQ', kind: 'equity', currency: 'USD', name: 'NVIDIA' },
+         { id: 'THYAO@XIST', label: 'THYAO', exchange: 'BIST', kind: 'equity', currency: 'TRY', name: 'Türk Hava Yolları' }],
+    } });
+  });
+  await page.route('**/api/assets?kind=stock', route => route.fulfill({ json: {
+    rows: [{ id: 'NVDA', price: 140, change: 3.2, volume: 45_000_000 }],
+  } }));
+  await page.route('**/api/alerts', route => route.fulfill({ json: { rules: [], events: [], monitor: { lastCycleAt: now } } }));
+  await page.route('**/api/quote?**', route => route.fulfill({ json: {
+    symbol: 'NVDA', source: 'yahoo_chart', feed: yahoo, price: 140, time: minute, observedAt: minute + 1,
+  } }));
+  await page.routeWebSocket('**/api/stream?**', () => {});
+  const seenIntervals = [];
+  await page.route('**/api/bars?**', route => {
+    const query = new URL(route.request().url()).searchParams;
+    const sym = query.get('symbol') ?? 'NVDA';
+    const iv = query.get('interval') ?? '1d';
+    seenIntervals.push({ sym, iv });
+    const step = iv === '1d' ? 86400 : 3600;
+    const isUp = sym === 'NVDA';
+    const base = isUp ? 130 : 95000;
+    const bars = Array.from({ length: 30 }, (_, idx) => bar(minute - step * (30 - idx), isUp ? base + idx : base - idx * 100));
+    return route.fulfill({ json: {
+      symbol: sym,
+      label: sym === 'binance:BTCUSDT' ? 'BTC/USDT' : sym,
+      mode: sym.startsWith('binance:') ? 'live' : 'stock',
+      interval: iv,
+      source: sym.startsWith('binance:') ? 'binance' : 'yahoo_chart',
+      feed: sym.startsWith('binance:') ? feed(binance, 'poll') : yahoo,
+      observedAt: minute + 1,
+      supportedIntervals: ['1m', '5m', '15m', '30m', '1h', '1d', '1w'],
+      complete: true,
+      bars: query.has('before') ? [] : bars,
+    } });
+  });
+  try {
+    await page.goto(url);
+    await page.waitForFunction(() =>
+      !!document.querySelector('[data-mode="stock"]') && !!document.querySelector('[data-mode="live"]'));
+    await page.locator('.pane-price-up').waitFor();
+    await page.locator('.pane-price-down').waitFor();
+
+    // Open Sembol ara and verify immediate keyboard focus, SVG ticker icons & category tabs
+    await page.getByRole('button', { name: /Sembol ara/i }).click();
+    await page.locator('dialog[open]').waitFor();
+    const isSearchFocused = await page.evaluate(() => {
+      const active = document.activeElement;
+      return active instanceof HTMLInputElement && !!active.closest('dialog[open]');
+    });
+    assert.ok(isSearchFocused, 'SymbolDialog search input must autofocus immediately');
+    await page.locator('dialog[open] .ticker-icon').first().waitFor();
+    await page.locator('dialog[open]').getByRole('tab', { name: 'BIST' }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+
+    // Top bulk interval selector applies to all panes (both NVDA and BTCUSDT fetch 15m)
+    seenIntervals.length = 0;
+    await page.locator('.bulk-intervals').getByRole('button', { name: '15 dk' }).click();
+    await page.waitForFunction(() =>
+      Array.from(document.querySelectorAll('.pane-interval-select')).every(el => el.value === '15m'));
+    assert.ok(seenIntervals.some(x => x.sym === 'NVDA' && x.iv === '15m'));
+    assert.ok(seenIntervals.some(x => x.sym === 'binance:BTCUSDT' && x.iv === '15m'));
+
+    // Right-click canvas opens chart context menu
+    const stage = page.locator('.workspace-pane[data-mode="stock"] .chart-stage');
+    const box = await stage.boundingBox();
+    assert.ok(box);
+    await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.4, { button: 'right' });
+    await page.locator('.chart-context-menu').waitFor();
+    await page.keyboard.press('Escape');
+
+    // Shared workspace drawing bar Cetvel activates drawing-gate with crosshair cursor
+    await page.locator('.shared-drawing-bar').getByRole('button', { name: 'Cetvel' }).click();
+    const gate = page.locator('.workspace-pane[data-mode="stock"] .drawing-gate');
+    await gate.waitFor();
+    const cursor = await gate.evaluate(el => getComputedStyle(el).cursor);
+    assert.equal(cursor, 'crosshair');
+    console.log('PASS Mixed stock+crypto 2-pane, autofocus SymbolDialog, bulk interval, right-click menu, and shared Cetvel work');
+  } finally {
+    await page.close();
+  }
+}
+
 try {
   await stockIsolation();
+  await fullHistoryAndPre1970Coherence();
   await spotRecovery();
   await corruptStorageAndLayout();
   await indicatorSettingsAndModalFlow();
+  await mixedWorkspaceSymbolDialogAndDrawingFlow();
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

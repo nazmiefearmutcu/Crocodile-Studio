@@ -1,4 +1,5 @@
 import { useMemo, useSyncExternalStore } from 'react';
+import { type SessionSchedule } from './data';
 import { sameFeed, type FeedIdentity } from './feed-identity';
 
 type StockQuote = {
@@ -12,7 +13,21 @@ type StockQuote = {
   delaySeconds?: number | null;
   feed?: FeedIdentity;
   sourceTimeNs?: string;
+  sessionSchedule?: SessionSchedule;
 };
+
+function sameSessionSchedule(a?: SessionSchedule, b?: SessionSchedule): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.timeZone !== b.timeZone || (a.venue ?? null) !== (b.venue ?? null) ||
+    a.hasExtended !== b.hasExtended || a.windows.length !== b.windows.length) return false;
+  for (let i = 0; i < a.windows.length; i++) {
+    const wa = a.windows[i];
+    const wb = b.windows[i];
+    if (wa.session !== wb.session || wa.start !== wb.start || wa.end !== wb.end) return false;
+  }
+  return true;
+}
 type Listener = () => void;
 type Entry = {
   listeners: Map<Listener, number>;
@@ -77,7 +92,8 @@ function schedule(symbol: string, entry: Entry) {
       if (previous?.time === value.time && previous.symbol === value.symbol && previous.price === value.price && previous.change === value.change &&
         previous.currency === value.currency && previous.sessionStart === value.sessionStart &&
         previous.sessionEnd === value.sessionEnd && previous.delaySeconds === value.delaySeconds &&
-        (!previous.feed && !value.feed || sameFeed(previous.feed, value.feed))) return;
+        (!previous.feed && !value.feed || sameFeed(previous.feed, value.feed)) &&
+        sameSessionSchedule(previous?.sessionSchedule, value.sessionSchedule)) return;
       entry.value = value;
       for (const listener of entry.listeners.keys()) listener();
     } catch {

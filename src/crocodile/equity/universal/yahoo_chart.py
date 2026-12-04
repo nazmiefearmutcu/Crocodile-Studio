@@ -120,7 +120,7 @@ INTRADAY_WINDOWS: Final[Mapping[str, timedelta]] = MappingProxyType(
     }
 )
 YAHOO_INTERVAL: Final[Mapping[str, str]] = MappingProxyType(
-    {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "60m", "1d": "1d"}
+    {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "60m", "1d": "1d", "1w": "1wk"}
 )
 FULL_HISTORY: Final = timedelta(days=99 * 365)
 DEFAULT_BACKOFF_S: Final = 5.0
@@ -227,8 +227,10 @@ def intraday_window(interval: str, captured_at_ns: int) -> tuple[int, int]:
     """(earliest, latest) instants Yahoo can serve for an intraday ``interval``."""
     span = INTRADAY_WINDOWS.get(interval)
     if span is None:
-        raise ValueError(f"{interval!r} has no intraday window; the intraday intervals are "
-                         f"{sorted(INTRADAY_WINDOWS)}")
+        raise ValueError(
+            f"{interval!r} has no intraday window; the intraday intervals are "
+            f"{sorted(INTRADAY_WINDOWS)}"
+        )
     return captured_at_ns - _ns(span), captured_at_ns
 
 
@@ -238,7 +240,7 @@ def full_history_window(captured_at_ns: int) -> tuple[int, int]:
 
 
 _INTERVAL_SECONDS: Final[Mapping[str, int]] = MappingProxyType(
-    {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "1d": 86_400}
+    {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "1d": 86_400, "1w": 604_800}
 )
 _WARNED_EXCHANGE_NAMES: set[str] = set()
 
@@ -346,6 +348,7 @@ def parse_chart(
     opens, highs, lows, closes, volumes = columns
 
     daily = interval == DAILY_INTERVAL
+    weekly = interval == "1w"
     interval_s = _INTERVAL_SECONDS[interval]
     captured_s = captured_at_ns // _NS_PER_SECOND
     dropped_incomplete = dropped_duplicate = dropped_null = dropped_outside = 0
@@ -358,12 +361,13 @@ def parse_chart(
         values = tuple(_as_number(value) for value in raw_values)
         if not isinstance(ts, int) or isinstance(ts, bool):
             raise ChartPayloadError(f"a timestamp is not an integer: {ts!r}")
-        if daily:
+        if daily or weekly:
             session = session_date_of(ts, listing.tz)
-            if through_session is not None and session > through_session:
+            session_key = session - timedelta(days=session.weekday()) if weekly else session
+            if through_session is not None and session_key > through_session:
                 dropped_incomplete += 1
                 continue
-            source_ts = daily_bar_ts_ns(session)
+            source_ts = daily_bar_ts_ns(session_key)
         else:
             end = intraday_end(ts) if intraday_end is not None else ts + interval_s
             if end > captured_s:
@@ -407,7 +411,7 @@ def parse_chart(
                 volume=volume,
                 currency=quote_unit.currency,
                 price_scale=quote_unit.price_scale,
-                adjustment=YAHOO_CHART_ADJUSTMENT if daily else None,
+                adjustment=YAHOO_CHART_ADJUSTMENT if (daily or weekly) else None,
             )
         )
 
@@ -684,9 +688,7 @@ def _yahoo_grammar() -> SuffixGrammar:
 
 def _us_mics(grammar: SuffixGrammar, catalogue: ExchangeRegistry) -> frozenset[str]:
     supported = grammar.supported_mics()
-    return frozenset(
-        info.mic for info in catalogue.by_country(US_COUNTRY) if info.mic in supported
-    )
+    return frozenset(info.mic for info in catalogue.by_country(US_COUNTRY) if info.mic in supported)
 
 
 def _us_listing(local: str, grammar: SuffixGrammar, catalogue: ExchangeRegistry) -> ChartListing:
@@ -796,11 +798,60 @@ class YahooChartProvider(PullProvider):
     supported_channels: ClassVar[frozenset[str] | None] = frozenset({"ohlcv", "corp_action"})
     supported_mics: ClassVar[frozenset[str] | None] = frozenset(
         {
-            "ASEX", "BMEX", "BVMF", "MISX", "ROCO", "XAMS", "XASX", "XBKK", "XBOG", "XBOM", "XBRU",
-            "XBSE", "XBUD", "XBUE", "XCAI", "XCSE", "XDUB", "XETR", "XFRA", "XHEL", "XHKG", "XIDX",
-            "XIST", "XJPX", "XJSE", "XKAR", "XKLS", "XKRX", "XLIM", "XLIS", "XLON", "XMEX", "XMIL",
-            "XNAS", "XNSE", "XNYS", "XNZE", "XOSL", "XPAR", "XPRA", "XSAU", "XSES", "XSGO", "XSHE",
-            "XSHG", "XSTC", "XSTO", "XSTU", "XSWX", "XTAE", "XTAI", "XTSE", "XWAR", "XWBO",
+            "ASEX",
+            "BMEX",
+            "BVMF",
+            "MISX",
+            "ROCO",
+            "XAMS",
+            "XASX",
+            "XBKK",
+            "XBOG",
+            "XBOM",
+            "XBRU",
+            "XBSE",
+            "XBUD",
+            "XBUE",
+            "XCAI",
+            "XCSE",
+            "XDUB",
+            "XETR",
+            "XFRA",
+            "XHEL",
+            "XHKG",
+            "XIDX",
+            "XIST",
+            "XJPX",
+            "XJSE",
+            "XKAR",
+            "XKLS",
+            "XKRX",
+            "XLIM",
+            "XLIS",
+            "XLON",
+            "XMEX",
+            "XMIL",
+            "XNAS",
+            "XNSE",
+            "XNYS",
+            "XNZE",
+            "XOSL",
+            "XPAR",
+            "XPRA",
+            "XSAU",
+            "XSES",
+            "XSGO",
+            "XSHE",
+            "XSHG",
+            "XSTC",
+            "XSTO",
+            "XSTU",
+            "XSWX",
+            "XTAE",
+            "XTAI",
+            "XTSE",
+            "XWAR",
+            "XWBO",
         }
     )  # the 54 MICs of task 05's grammar_yahoo_chart.csv; a test keeps literal == grammar
     unservable_channels: ClassVar[Mapping[str, str]] = MappingProxyType(

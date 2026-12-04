@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowDownUp, ArrowUpRight, Grid2X2, List, Search, Star } from 'lucide-react';
 import { amount, percent, price, shortSymbol, tone, type Overview } from './data';
 import { MarketHeatmap } from './MarketHeatmap';
+import { TickerIcon } from './TickerIcon';
 
 type Props = {
   overview?: Overview;
@@ -41,14 +42,15 @@ export function Market({ overview, error, retry, onOpen, onPin, watch }: Props) 
   }, [aggregate, filter, minimum, movement, descending, sort, view]);
   const advancing = aggregate.filter(row => row.change > 0).length;
   const declining = aggregate.filter(row => row.change < 0).length;
+  const topVolume = Math.max(1, ...rows.slice(0, 10).map(r => r.quoteVolume));
 
   function sortBy(column: Sort) {
     if (sort === column) setDescending(value => !value);
     else { setSort(column); setDescending(true); }
   }
-  return <section className="analysis-page">
+  return <section className="analysis-page market-scanner">
     <div className="page-title">
-      <div><h1>Piyasa tarayıcısı</h1><p>Binance Spot · USDT pariteleri · Sabit coinler hariç</p></div>
+      <div><h1>Piyasa tarayıcısı</h1><p>Binance Spot · Hacme göre sıralı USDT pariteleri · Sabit coinler hariç</p></div>
       <div className="segmented" aria-label="Görünüm">
         <button className={view === 'table' ? 'selected' : ''} onClick={() => setView('table')}><List size={16} /> Liste</button>
         <button className={view === 'map' ? 'selected' : ''} onClick={() => setView('map')}><Grid2X2 size={16} /> Isı haritası</button>
@@ -79,11 +81,22 @@ export function Market({ overview, error, retry, onOpen, onPin, watch }: Props) 
             </th>)}
           <th>Favori</th>
         </tr></thead>
-        <tbody>{rows.slice(0, limit).map(row =>
-          <tr key={row.id}><td><button className="table-symbol" onClick={() => onOpen(row.id)}>{shortSymbol(row.id)}<ArrowUpRight size={13} /></button></td>
-            <td>{price(row.price)}</td><td className={tone(row.change)}>{percent(row.change)}</td><td>{amount(row.quoteVolume)}</td>
+        <tbody>{rows.slice(0, limit).map(row => {
+          const volPct = Math.min(100, Math.round((row.quoteVolume / topVolume) * 100));
+          return <tr key={row.id}>
+            <td><button className="table-symbol" onClick={() => onOpen(row.id)}>
+              <TickerIcon symbol={row.id} kind={row.kind} size={22} />
+              <span>{shortSymbol(row.id)}</span><ArrowUpRight size={13} />
+            </button></td>
+            <td className="num-strong">{price(row.price)}</td>
+            <td><span className={`scanner-chg ${tone(row.change)}`}>{percent(row.change)}</span></td>
+            <td className="vol-cell">
+              <div className="vol-cell-wrap"><i style={{ width: `${volPct}%` }} /><span>{amount(row.quoteVolume)}</span></div>
+            </td>
             <td><button className={watch.includes(row.id) ? 'tool starred' : 'tool'} onClick={() => onPin(row.id)}
-              aria-label={`${shortSymbol(row.id)} favori`} aria-pressed={watch.includes(row.id)}><Star size={16} /></button></td></tr>)}</tbody>
+              aria-label={`${shortSymbol(row.id)} favori`} aria-pressed={watch.includes(row.id)}><Star size={16} /></button></td>
+          </tr>;
+        })}</tbody>
       </table></div>
       {rows.length > limit && <button className="quiet-button more" onClick={() => setLimit(value => value + 50)}>Daha fazla göster</button>}
     </>}

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -128,9 +128,26 @@ async def test_hourly_alias_delay_sort_order_paging_and_cache(
     assert client.calls[-1][1]["period2"] == _at(20, 12, 30)
 
     count = len(client.calls)
-    retained = await stocks.stock_bars(market, "THYAO@XIST", "1m", 10, _at(12, 14, 20))
+    # 8 days ago is within the 29-day 1m retention window and fetches a 7-day chunk
+    client.payloads["THYAO.IS"] = _chart(
+        "THYAO.IS",
+        "IST",
+        "TRY",
+        "1m",
+        [_at(12, 14, 15)],
+        [105.0],
+    )
+    chunk_1m = await stocks.stock_bars(market, "THYAO@XIST", "1m", 10, _at(12, 14, 20))
+    assert len(client.calls) == count + 1
+    assert client.calls[-1][1]["period1"] == _at(12, 14, 20) - 1 - 7 * stocks.DAY_SECONDS
+    assert [bar["time"] for bar in chunk_1m["bars"]] == [_at(12, 14, 15)]
+
+    count = len(client.calls)
+    # 31 days ago is outside the 29-day 1m retention window -> empty without upstream request
+    retained = await stocks.stock_bars(market, "THYAO@XIST", "1m", 10, _at(20, 14, 20) - 31 * 86400)
     assert retained["bars"] == []
     assert retained["observedAt"] is None
+    assert retained["complete"] is True
     assert len(client.calls) == count
 
 
@@ -437,7 +454,15 @@ async def test_stock_quote_uses_timestamped_last_price_independently_of_candles(
     assert await stocks.stock_quote(market, "yahoo_chart:THYAO.IS") is quote
     assert client.calls[0][1]["interval"] == "1d"
     assert len(client.calls) == 1
-    assert quote == {
+    schedule = quote["sessionSchedule"]
+    assert schedule["timeZone"] == "Europe/Istanbul"
+    assert schedule["venue"] == "XIST"
+    assert schedule["hasExtended"] is False
+    assert schedule["windows"][:2] == [
+        {"session": "regular", "start": _at(20, 7, 0), "end": _at(20, 15, 0)},
+        {"session": "regular", "start": _at(23, 7, 0), "end": _at(23, 15, 0)},
+    ]
+    assert {key: value for key, value in quote.items() if key != "sessionSchedule"} == {
         "symbol": "THYAO@XIST",
         "source": "yahoo_chart",
         "feed": {
@@ -1138,10 +1163,22 @@ async def test_warmup_extended_daily_quote_depth_fallback_options_nan_and_search
         await stocks.stock_bars(m_board, "NVDA", "4h", 5, None)
     assert bad_iv.value.code == "invalid_interval"
 
-    w_market, _ = _market(monkeypatch, _at(15, 20, 0), {"NVDA": daily_payload})
-    with pytest.raises(ApiError) as bad_wk:
-        await stocks.stock_bars(w_market, "NVDA", "1w", 5, None)
-    assert bad_wk.value.code == "invalid_interval"
+    weekly_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1wk",
+        [int(datetime(2026, 11, 2, 14, 30, tzinfo=UTC).timestamp())],
+        [140.0],
+        end=int(datetime(2026, 11, 6, 21, 0, tzinfo=UTC).timestamp()),
+        zone="America/New_York",
+    )
+    w_market, _ = _market(monkeypatch, _at(15, 20, 0), {"NVDA": weekly_payload})
+    wk = await stocks.stock_bars(w_market, "NVDA", "1w", 5, None)
+    assert wk["interval"] == "1w"
+    assert [bar["time"] for bar in wk["bars"]] == [
+        int(datetime(2026, 11, 2, 0, 0, tzinfo=UTC).timestamp())
+    ]
 
     spy_client = ChartProvider(
         {
@@ -1209,3 +1246,436 @@ async def test_warmup_extended_daily_quote_depth_fallback_options_nan_and_search
         cast(Any, SimpleNamespace(cache=ResponseCache())), "options"
     )
     assert opt_board["rows"] == []
+
+
+@pytest.mark.asyncio
+async def test_extended_daily_preserves_split_adjusted_feed_across_pages_and_full_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 700 closed daily sessions + live post-market update on the latest session
+    base = datetime(2024, 1, 2, 14, 30, tzinfo=UTC)
+    days = [int((base + timedelta(days=i)).timestamp()) for i in range(700)]
+    prices = [50.0 + i * 0.1 for i in range(700)]
+    last_close_ts = days[-1] + 3 * 3600 + 1800
+    daily_payload = _chart(
+        "NVDA", "NMS", "USD", "1d", days, prices, end=last_close_ts, zone="America/New_York"
+    )
+    daily_payload["chart"]["result"][0]["meta"]["firstTradeDate"] = days[0]
+    one_min_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1m",
+        [last_close_ts + 60],
+        [125.0],
+        end=last_close_ts,
+        zone="America/New_York",
+    )
+    one_min_meta = one_min_payload["chart"]["result"][0]["meta"]
+    one_min_meta["currentTradingPeriod"] = {
+        "pre": {"start": days[-1] - 19800, "end": days[-1]},
+        "regular": {"start": days[-1], "end": last_close_ts},
+        "post": {"start": last_close_ts, "end": last_close_ts + 14400},
+    }
+    one_min_meta["tradingPeriods"] = {
+        phase: [[period]] for phase, period in one_min_meta["currentTradingPeriod"].items()
+    }
+
+    class BothProvider(ChartProvider):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
+            self.calls.append((symbol, kwargs))
+            return 200, self.payloads[kwargs["interval"]]
+
+    client = BothProvider({"1d": daily_payload, "1m": one_min_payload})
+    market: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=client, session=None)
+    monkeypatch.setattr(stocks, "now_ns", lambda: (last_close_ts + 120) * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: client)
+
+    page1 = await stocks.stock_bars(
+        market, "NVDA", "1d", 100, None, include_open=True, extended=True
+    )
+    page2 = await stocks.stock_bars(
+        market, "NVDA", "1d", 100, page1["bars"][0]["time"], include_open=False, extended=True
+    )
+    assert page1["feed"] == page2["feed"]
+    assert page1["feed"]["adjustment"] == "split_adjusted"
+    assert page1["bars"][-1]["feed"]["session"] == "extended"
+
+    full_page = await stocks.stock_bars(
+        market, "NVDA", "1d", 100, None, include_open=True, extended=True, full=True
+    )
+    assert len(full_page["bars"]) == 700
+    assert full_page["complete"] is True
+    assert full_page["feed"] == page1["feed"]
+    assert client.calls[-1][1]["period1"] == stocks.FULL_HISTORY_START - stocks.DAY_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_stock_full_history_pre1970_intraday_limits_and_gap_widening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Pre-1970 full history (e.g., 1927-12-30) widens automatically and succeeds on Windows
+    pre_1970_ts = int((datetime(1927, 12, 30, 14, 30, tzinfo=UTC)).timestamp())
+    recent_ts = _at(20, 14, 30)
+    gspc_payload = _chart(
+        "^GSPC",
+        "SNP",
+        "USD",
+        "1d",
+        [pre_1970_ts, recent_ts],
+        [17.66, 6000.0],
+        kind="INDEX",
+        end=_at(20, 21),
+        zone="America/New_York",
+    )
+    gspc_payload["chart"]["result"][0]["meta"]["firstTradeDate"] = pre_1970_ts
+    # Simulate an even earlier firstTradeDate (< FULL_HISTORY_START) triggering one widen re-fetch
+    earlier_birth = stocks.FULL_HISTORY_START - 10 * stocks.DAY_SECONDS
+    gspc_payload["chart"]["result"][0]["meta"]["firstTradeDate"] = earlier_birth
+    m_pre, c_pre = _market(monkeypatch, _at(21, 10), {"^GSPC": gspc_payload})
+    full_idx = await stocks.stock_bars(m_pre, "yahoo_chart:^GSPC", "1d", 100, None, full=True)
+    assert len(c_pre.calls) == 2
+    assert c_pre.calls[1][1]["period1"] == earlier_birth - 2 * stocks.DAY_SECONDS
+    assert full_idx["bars"][0]["time"] < 0
+    assert full_idx["complete"] is True
+
+    # 2. Multi-year gap during paging widens to fetch older bars before stopping
+    old_ts = int(datetime(2015, 1, 5, 14, 30, tzinfo=UTC).timestamp())
+
+    class GapProvider(ChartProvider):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
+            self.calls.append((symbol, kwargs))
+            p1 = kwargs["period1"]
+            if p1 > old_ts:
+                empty = _chart("NVDA", "NMS", "USD", "1d", [], [], zone="America/New_York")
+                empty["chart"]["result"][0]["meta"]["firstTradeDate"] = old_ts
+                return 200, empty
+            filled = _chart("NVDA", "NMS", "USD", "1d", [old_ts], [20.0], zone="America/New_York")
+            filled["chart"]["result"][0]["meta"]["firstTradeDate"] = old_ts
+            return 200, filled
+
+    gap_client = GapProvider({})
+    m_gap: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=gap_client)
+    monkeypatch.setattr(stocks, "now_ns", lambda: _at(21, 10) * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: gap_client)
+    widened_page = await stocks.stock_bars(m_gap, "NVDA", "1d", 10, _at(20, 0))
+    assert len(gap_client.calls) == 2
+    assert [bar["time"] for bar in widened_page["bars"]] == [
+        int(datetime(2015, 1, 5, 0, 0, tzinfo=UTC).timestamp())
+    ]
+    assert widened_page["complete"] is True
+
+    # 3. 1h full history sets historyLimitDays=730 & complete=True; 1m sets historyLimitDays=30
+    hourly = _chart("NVDA", "NMS", "USD", "1h", [_at(19, 14, 30)], [150.0], zone="America/New_York")
+    m_1h, _ = _market(monkeypatch, _at(20, 14, 30), {"NVDA": hourly})
+    res_1h = await stocks.stock_bars(m_1h, "NVDA", "1h", 10, None, full=True)
+    assert res_1h["historyLimitDays"] == 730
+    assert res_1h["complete"] is True
+
+    minute = _chart("NVDA", "NMS", "USD", "1m", [_at(19, 14, 30)], [150.0], zone="America/New_York")
+    m_1m, _ = _market(monkeypatch, _at(20, 14, 30), {"NVDA": minute})
+    res_1m = await stocks.stock_bars(m_1m, "NVDA", "1m", 10, None, full=True)
+    assert res_1m["historyLimitDays"] == 30
+    assert res_1m["complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_stock_weekly_open_bar_and_bond_support(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Wednesday 2026-11-18 during session: prior week closed, current week in openBar
+    prev_week = int(datetime(2026, 11, 9, 14, 30, tzinfo=UTC).timestamp())
+    wed_open = int(datetime(2026, 11, 18, 14, 30, tzinfo=UTC).timestamp())
+    wed_end = int(datetime(2026, 11, 18, 21, 0, tzinfo=UTC).timestamp())
+    wed_tick = int(datetime(2026, 11, 18, 16, 0, tzinfo=UTC).timestamp())
+    payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1wk",
+        [prev_week, int(datetime(2026, 11, 16, 14, 30, tzinfo=UTC).timestamp()), wed_tick],
+        [140.0, 145.0, 145.0],
+        end=wed_end,
+        zone="America/New_York",
+    )
+    meta = payload["chart"]["result"][0]["meta"]
+    meta["currentTradingPeriod"]["regular"] = {"start": wed_open, "end": wed_end}
+    meta.update(regularMarketTime=wed_tick, regularMarketPrice=145.0)
+    payload["chart"]["result"][0]["indicators"]["quote"][0]["volume"] = [100, 50, 0]
+
+    market, _ = _market(monkeypatch, wed_tick + 60, {"NVDA": payload})
+    wk = await stocks.stock_bars(market, "NVDA", "1w", 10, None, include_open=True, full=True)
+    assert [bar["time"] for bar in wk["bars"]] == [
+        int(datetime(2026, 11, 9, 0, 0, tzinfo=UTC).timestamp())
+    ]
+    assert wk["openBar"]["time"] == int(datetime(2026, 11, 16, 0, 0, tzinfo=UTC).timestamp())
+    assert wk["openBar"]["volume"] == 50
+
+    # Bonds support 1w as well as 1d
+    bond_payload = _chart(
+        "^TNX",
+        "CGI",
+        "USD",
+        "1wk",
+        [prev_week],
+        [4.2],
+        kind="INDEX",
+        end=wed_end,
+        zone="America/Chicago",
+    )
+    m_bond, _ = _market(monkeypatch, wed_tick + 60, {"^TNX": bond_payload})
+    bond_wk = await stocks.stock_bars(m_bond, "yahoo_chart:^TNX", "1w", 10, None, full=True)
+    assert bond_wk["supportedIntervals"] == ["1d", "1w"]
+    assert bond_wk["bars"][0]["close"] == pytest.approx(4.2)
+
+
+@pytest.mark.asyncio
+async def test_session_schedule_us_extended_early_close_breaks_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. NVDA (XNAS) on 2026-12-24 early close (09:30..13:00 EST -> 14:30..18:00 UTC)
+    # skipping Christmas Dec 25 -> Dec 28
+    observed_xmas_eve = int(datetime(2026, 12, 24, 15, 0, tzinfo=UTC).timestamp())
+    nvda_payload = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1d",
+        [observed_xmas_eve],
+        [150.0],
+        end=int(datetime(2026, 12, 24, 18, 0, tzinfo=UTC).timestamp()),
+        zone="America/New_York",
+    )
+    meta = nvda_payload["chart"]["result"][0]["meta"]
+    meta["currentTradingPeriod"] = {
+        "pre": {
+            "start": int(datetime(2026, 12, 24, 9, 0, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 24, 14, 30, tzinfo=UTC).timestamp()),
+        },
+        "regular": {
+            "start": int(datetime(2026, 12, 24, 14, 30, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 24, 18, 0, tzinfo=UTC).timestamp()),
+        },
+        "post": {
+            "start": int(datetime(2026, 12, 24, 18, 0, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 24, 22, 0, tzinfo=UTC).timestamp()),
+        },
+    }
+    meta.update(regularMarketPrice=150.0, regularMarketTime=observed_xmas_eve)
+    m_nvda, _ = _market(monkeypatch, observed_xmas_eve, {"NVDA": nvda_payload})
+    nvda_quote = await stocks.stock_quote(m_nvda, "NVDA")
+    sched = nvda_quote["sessionSchedule"]
+    assert sched["timeZone"] == "America/New_York"
+    assert sched["hasExtended"] is True
+    assert sched["windows"][:5] == [
+        {
+            "session": "pre",
+            "start": int(datetime(2026, 12, 24, 9, 0, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 24, 14, 30, tzinfo=UTC).timestamp()),
+        },
+        {
+            "session": "regular",
+            "start": int(datetime(2026, 12, 24, 14, 30, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 24, 18, 0, tzinfo=UTC).timestamp()),
+        },
+        {
+            "session": "post",
+            "start": int(datetime(2026, 12, 24, 18, 0, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 24, 22, 0, tzinfo=UTC).timestamp()),
+        },
+        {
+            "session": "overnight",
+            "start": int(datetime(2026, 12, 28, 1, 0, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 28, 9, 0, tzinfo=UTC).timestamp()),
+        },
+        {
+            "session": "pre",
+            "start": int(datetime(2026, 12, 28, 9, 0, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 28, 14, 30, tzinfo=UTC).timestamp()),
+        },
+    ]
+
+    # stock_bars includes sessionSchedule on initial load (before is None), omits on paging
+    nvda_head = await stocks.stock_bars(m_nvda, "NVDA", "1d", 10, None)
+    assert nvda_head["sessionSchedule"]["venue"] == "XNAS"
+    nvda_page = await stocks.stock_bars(m_nvda, "NVDA", "1d", 10, observed_xmas_eve)
+    assert "sessionSchedule" not in nvda_page
+
+    # 2. SPY resolves ARCX venue via PCX while using operating MIC XNYS for calendar_for()
+    spy_payload = _chart(
+        "SPY",
+        "PCX",
+        "USD",
+        "1d",
+        [observed_xmas_eve],
+        [500.0],
+        kind="ETF",
+        end=int(datetime(2026, 12, 24, 18, 0, tzinfo=UTC).timestamp()),
+        zone="America/New_York",
+    )
+    spy_meta = spy_payload["chart"]["result"][0]["meta"]
+    spy_meta.update(regularMarketPrice=500.0, regularMarketTime=observed_xmas_eve)
+    m_spy, _ = _market(monkeypatch, observed_xmas_eve, {"SPY": spy_payload})
+    spy_quote = await stocks.stock_quote(m_spy, "SPY")
+    assert spy_quote["sessionSchedule"]["hasExtended"] is True
+    assert spy_quote["sessionSchedule"]["timeZone"] == "America/New_York"
+
+    # 3. Tokyo 7203@XJPX includes midday break window
+    tokyo_obs = int(datetime(2026, 12, 4, 2, 0, tzinfo=UTC).timestamp())
+    tokyo_payload = _chart("7203.T", "JPX", "JPY", "1d", [tokyo_obs], [2800.0], zone="Asia/Tokyo")
+    tokyo_payload["chart"]["result"][0]["meta"].update(
+        regularMarketPrice=2800.0, regularMarketTime=tokyo_obs
+    )
+    m_tokyo, _ = _market(monkeypatch, tokyo_obs, {"7203.T": tokyo_payload})
+    tokyo_quote = await stocks.stock_quote(m_tokyo, "7203@XJPX")
+    assert tokyo_quote["sessionSchedule"]["hasExtended"] is False
+    assert tokyo_quote["sessionSchedule"]["windows"][:3] == [
+        {
+            "session": "regular",
+            "start": int(datetime(2026, 12, 4, 0, 0, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 4, 2, 30, tzinfo=UTC).timestamp()),
+        },
+        {
+            "session": "break",
+            "start": int(datetime(2026, 12, 4, 2, 30, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 4, 3, 30, tzinfo=UTC).timestamp()),
+        },
+        {
+            "session": "regular",
+            "start": int(datetime(2026, 12, 4, 3, 30, tzinfo=UTC).timestamp()),
+            "end": int(datetime(2026, 12, 4, 6, 30, tzinfo=UTC).timestamp()),
+        },
+    ]
+
+    # 4. US Index ^GSPC resolves XNYS regular-only sessions without extended hours
+    gspc_payload = _chart(
+        "^GSPC",
+        "SNP",
+        "USD",
+        "1d",
+        [observed_xmas_eve],
+        [6000.0],
+        kind="INDEX",
+        zone="America/New_York",
+    )
+    gspc_payload["chart"]["result"][0]["meta"].update(
+        regularMarketPrice=6000.0, regularMarketTime=observed_xmas_eve
+    )
+    m_gspc, _ = _market(monkeypatch, observed_xmas_eve, {"^GSPC": gspc_payload})
+    gspc_quote = await stocks.stock_quote(m_gspc, "yahoo_chart:^GSPC")
+    assert gspc_quote["sessionSchedule"]["hasExtended"] is False
+    assert gspc_quote["sessionSchedule"]["windows"][0] == {
+        "session": "regular",
+        "start": int(datetime(2026, 12, 24, 14, 30, tzinfo=UTC).timestamp()),
+        "end": int(datetime(2026, 12, 24, 18, 0, tzinfo=UTC).timestamp()),
+    }
+
+    # 5. EURUSD=X falls back to Yahoo regular period when active, omits when missing/expired
+    fx_obs = int(datetime(2026, 12, 4, 12, 0, tzinfo=UTC).timestamp())
+    fx_payload = _chart(
+        "EURUSD=X",
+        "CCY",
+        "USD",
+        "1d",
+        [fx_obs],
+        [1.08],
+        kind="CURRENCY",
+        zone="Europe/London",
+    )
+    fx_payload["chart"]["result"][0]["meta"]["currentTradingPeriod"] = {
+        "regular": {"start": fx_obs - 3600, "end": fx_obs + 7200}
+    }
+    fx_payload["chart"]["result"][0]["meta"].update(
+        regularMarketPrice=1.08, regularMarketTime=fx_obs
+    )
+    m_fx, _ = _market(monkeypatch, fx_obs, {"EURUSD=X": fx_payload})
+    fx_quote = await stocks.stock_quote(m_fx, "yahoo_chart:EURUSD=X")
+    assert fx_quote["sessionSchedule"] == {
+        "timeZone": "Europe/London",
+        "venue": "CCY",
+        "hasExtended": False,
+        "windows": [{"session": "regular", "start": fx_obs - 3600, "end": fx_obs + 7200}],
+    }
+
+    expired_fx = _chart(
+        "EURUSD=X", "CCY", "USD", "1d", [fx_obs], [1.08], kind="CURRENCY", zone="Europe/London"
+    )
+    expired_fx["chart"]["result"][0]["meta"].update(
+        regularMarketPrice=1.08, regularMarketTime=fx_obs
+    )
+    m_fx_none, _ = _market(monkeypatch, fx_obs, {"EURUSD=X": expired_fx})
+    fx_none_quote = await stocks.stock_quote(m_fx_none, "yahoo_chart:EURUSD=X")
+    assert "sessionSchedule" not in fx_none_quote
+
+
+@pytest.mark.asyncio
+async def test_stock_full_orderflow_multi_interval_parallel_1m_and_volume_board(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. stock_orderflow with interval="1d", full=True keeps multi-year deltaBars without 6h split
+    multi_days = [_at(1, 14, 30) + i * 86400 for i in range(10)]
+    multi_prices = [100.0, 102.0, 101.0, 104.0, 106.0, 105.0, 107.0, 109.0, 108.0, 111.0]
+    nvda_1d = _chart(
+        "NVDA",
+        "NMS",
+        "USD",
+        "1d",
+        multi_days,
+        multi_prices,
+        end=multi_days[-1] + 23400,
+        zone="America/New_York",
+    )
+    nvda_1d["chart"]["result"][0]["indicators"]["quote"][0]["volume"] = [1000] * 10
+    m_flow, _ = _market(monkeypatch, multi_days[-1] + 24000, {"NVDA": nvda_1d})
+
+    flow_1d = await stocks.stock_orderflow(m_flow, "NVDA", interval="1d", full=True)
+    assert flow_1d["interval"] == "1d"
+    assert flow_1d["full"] is True
+    assert flow_1d["barSeconds"] == 86400
+    assert len(flow_1d["deltaBars"]) == 10
+    assert flow_1d["firstAt"] == flow_1d["deltaBars"][0]["time"]
+    assert flow_1d["lastAt"] == flow_1d["deltaBars"][-1]["time"]
+    assert flow_1d["deltaBars"][-1]["cumulativeDelta"] != 0
+    assert len(flow_1d["trades"]) == 10
+
+    # Invalid interval rejected cleanly
+    with pytest.raises(ApiError) as bad_flow_iv:
+        await stocks.stock_orderflow(m_flow, "NVDA", interval="4h")
+    assert bad_flow_iv.value.code == "invalid_interval"
+
+    # 2. stock_orderflow empty trades falls back to session_range_profile
+    empty_1m = _chart("NVDA", "NMS", "USD", "1m", [], [], zone="America/New_York")
+
+    class EmptyIntraday(ChartProvider):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
+            self.calls.append((symbol, kwargs))
+            return 200, (nvda_1d if kwargs["interval"] == "1d" else empty_1m)
+
+    m_fb: Any = SimpleNamespace(cache=ResponseCache(), stock_chart=EmptyIntraday({}), session=None)
+    monkeypatch.setattr(stocks, "now_ns", lambda: (multi_days[-1] + 24000) * SECOND)
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: m_fb.stock_chart)
+    flow_fb = await stocks.stock_orderflow(m_fb, "NVDA", interval="1m", full=False)
+    assert flow_fb["basis"] == "session_range_profile"
+    assert len(flow_fb["rangeProfile"]) > 0
+
+    # 3. 1m full=True parallel extra_chunks merges distinct bars across 7-day windows
+    now_1m = _at(25, 20, 0)
+
+    class ChunkedMinuteProvider(ChartProvider):
+        async def fetch_chart(self, symbol: str, **kwargs: Any) -> tuple[int, Any]:
+            self.calls.append((symbol, kwargs))
+            p1 = kwargs["period1"]
+            return 200, _chart(
+                "NVDA", "NMS", "USD", "1m", [p1 + 60], [140.0], zone="America/New_York"
+            )
+
+    m_chunks, _ = _market(monkeypatch, now_1m, {})
+    m_chunks.stock_chart = ChunkedMinuteProvider({})
+    monkeypatch.setattr(stocks, "YahooChartClient", lambda: m_chunks.stock_chart)
+    full_1m = await stocks.stock_bars(m_chunks, "NVDA", "1m", 10, None, full=True)
+    assert len(full_1m["bars"]) >= 2
+    assert full_1m["complete"] is True
+
+    # 4. asset_board includes volume on daily rows
+    board = await stocks.asset_board(m_flow, "stock")
+    nvda_row = next((r for r in board["rows"] if r["id"] == "NVDA"), None)
+    assert nvda_row is not None
+    assert nvda_row["volume"] == 1000.0

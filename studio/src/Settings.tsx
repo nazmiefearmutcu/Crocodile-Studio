@@ -1,39 +1,152 @@
-import { X } from 'lucide-react';
+import { useState } from 'react';
+import { Palette, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import noticeText from '../NOTICE?raw';
+import {
+  CHART_APPEARANCE_PRESETS, DEFAULT_CHART_APPEARANCE, DEFAULT_UI_PREFERENCES,
+  type ChartAppearance, type UiPreferences,
+} from './chart-theme';
 import type { Mode } from './data';
 import { defaultFlowOptions, flowPeriods, type FlowOptions } from './flow-options';
 import { ModalDialog } from './ModalDialog';
+import { resetStudioStorage } from './storage-validators';
 
 export type SourcePreference = Mode | 'auto';
+export type SettingsTab = 'appearance' | 'chart' | 'data' | 'about';
 
-export function Settings({ preference, setPreference, flow, setFlow, close, equityLive }: {
+function AppearanceColorRow({ label, value, onChange }: { label: string; value: string; onChange: (next: string) => void }) {
+  return (
+    <label className="settings-color-row">
+      <span>{label}</span>
+      <span className="settings-color-input">
+        <input type="color" aria-label={label} value={value.slice(0, 7)} onChange={event => onChange(event.target.value)} />
+        <code>{value.slice(0, 7)}</code>
+      </span>
+    </label>
+  );
+}
+
+export function Settings({
+  preference, setPreference, flow, setFlow, close, equityLive,
+  appearance = DEFAULT_CHART_APPEARANCE, setAppearance, onResetAppearance,
+  uiPrefs = DEFAULT_UI_PREFERENCES, setUiPrefs,
+  extendedHours = true, setExtendedHours,
+  initialTab = 'appearance',
+}: {
   preference: SourcePreference; setPreference: (value: SourcePreference) => void;
   flow: FlowOptions; setFlow: (value: FlowOptions) => void; close: () => void;
   equityLive?: 'iex' | 'sip' | null;
+  appearance?: ChartAppearance;
+  setAppearance?: (value: ChartAppearance) => void;
+  onResetAppearance?: () => void;
+  uiPrefs?: UiPreferences;
+  setUiPrefs?: (value: UiPreferences) => void;
+  extendedHours?: boolean;
+  setExtendedHours?: (value: boolean) => void;
+  initialTab?: SettingsTab;
 }) {
-  return <ModalDialog className="dialog settings-drawer" ariaLabel="Ayarlar" onClose={close}>
-    <div className="dialog-title"><div><h2>Ayarlar</h2><p>Crocodile Studio {__STUDIO_VERSION__}</p></div><button type="button" className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button></div>
-    <div className="settings-body">
-      <label className="alert-form-item">Veri kaynağı <select aria-label="Veri kaynağı tercihi" value={preference} onChange={event => setPreference(event.target.value as SourcePreference)}>
-        <option value="auto">Otomatik</option><option value="live">Binance Spot</option><option value="stock">Hisse piyasaları</option><option value="lake">Crocodile arşivi</option>
-      </select></label>
-      <p className="muted">Otomatik arama, seçilen sembole uygun kaynağı kullanır.</p>
-      <p className="muted">Hisseler için canlı WebSocket akışı (Yahoo) aktif. {equityLive ? `ABD hisselerinde Alpaca ${equityLive.toUpperCase()} işlem defteri de yapılandırıldı.` : ''}</p>
-      <h3>Emir akışı</h3>
-      <div className="strategy-range">
-        <label className="alert-form-item">Delta dönemi <select value={flow.periodMinutes ?? defaultFlowOptions.periodMinutes} onChange={event => setFlow({ ...flow, periodMinutes: Number(event.target.value) })}>
-          {flowPeriods.map(({ minutes, label }) => <option value={minutes} key={minutes}>{label}</option>)}
-        </select></label>
-        <label className="alert-form-item">Fiyat kademeleri <select value={flow.levels} onChange={event => setFlow({ ...flow, levels: Number(event.target.value) })}>
-          <option value={12}>12</option><option value={16}>16</option><option value={24}>24</option><option value={48}>48</option>
-        </select></label>
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const updateColor = (key: keyof ChartAppearance, hex: string) => setAppearance?.({ ...appearance, [key]: hex });
+
+  return (
+    <ModalDialog className="dialog settings-drawer" ariaLabel="Ayarlar" onClose={close}>
+      <div className="dialog-title">
+        <div><h2>Ayarlar</h2><p>Crocodile Studio {__STUDIO_VERSION__}</p></div>
+        <button type="button" className="tool" aria-label="Kapat" onClick={close}><X size={20} /></button>
       </div>
-      <label className="alert-form-item">Arşiv sağlayıcısı <input value={flow.archiveSource} maxLength={64} placeholder="Otomatik"
-        onChange={event => setFlow({ ...flow, archiveSource: event.target.value })} /></label>
-      <details className="notice-details">
-        <summary>Üçüncü parti lisanslar ve bildirimler (NOTICE)</summary>
-        <pre className="notice-text">{noticeText}</pre>
-      </details>
-    </div>
-  </ModalDialog>;
+      <div className="tv-settings-tabs" role="tablist" aria-label="Ayar sekmeleri">
+        <button type="button" role="tab" aria-selected={tab === 'appearance'} className={tab === 'appearance' ? 'selected' : ''} onClick={() => setTab('appearance')}>Görünüm</button>
+        <button type="button" role="tab" aria-selected={tab === 'chart'} className={tab === 'chart' ? 'selected' : ''} onClick={() => setTab('chart')}>Grafik</button>
+        <button type="button" role="tab" aria-selected={tab === 'data'} className={tab === 'data' ? 'selected' : ''} onClick={() => setTab('data')}>Veri & Akış</button>
+        <button type="button" role="tab" aria-selected={tab === 'about'} className={tab === 'about' ? 'selected' : ''} onClick={() => setTab('about')}>Hakkında</button>
+      </div>
+      <div className="settings-body" role="tabpanel">
+        {tab === 'appearance' && <>
+          <h3><Palette size={14} /> Tema şablonları</h3>
+          <div className="theme-preset-row">
+            {Object.entries(CHART_APPEARANCE_PRESETS).map(([key, preset]) => (
+              <button key={key} type="button" className="quiet-button" onClick={() => setAppearance?.(preset.values)}>
+                <i className="theme-swatch" style={{ background: preset.values.background, borderColor: preset.values.upColor }} />
+                <span>{preset.label}</span>
+              </button>
+            ))}
+          </div>
+          <h3>Grafik renkleri</h3>
+          <div className="settings-color-grid">
+            <AppearanceColorRow label="Grafik arka planı" value={appearance.background} onChange={v => updateColor('background', v)} />
+            <AppearanceColorRow label="Yatay ızgara" value={appearance.gridHorz} onChange={v => updateColor('gridHorz', v)} />
+            <AppearanceColorRow label="Dikey ızgara" value={appearance.gridVert} onChange={v => updateColor('gridVert', v)} />
+            <AppearanceColorRow label="Eksen yazısı" value={appearance.textColor} onChange={v => updateColor('textColor', v)} />
+            <AppearanceColorRow label="Crosshair çizgisi" value={appearance.crosshair} onChange={v => updateColor('crosshair', v)} />
+            <AppearanceColorRow label="Çizgi / Alan rengi" value={appearance.lineColor} onChange={v => updateColor('lineColor', v)} />
+          </div>
+          <h3>Mum renkleri</h3>
+          <div className="settings-color-grid">
+            <AppearanceColorRow label="Yükseliş gövdesi" value={appearance.upColor} onChange={v => updateColor('upColor', v)} />
+            <AppearanceColorRow label="Düşüş gövdesi" value={appearance.downColor} onChange={v => updateColor('downColor', v)} />
+            <AppearanceColorRow label="Yükseliş fitili" value={appearance.wickUpColor} onChange={v => updateColor('wickUpColor', v)} />
+            <AppearanceColorRow label="Düşüş fitili" value={appearance.wickDownColor} onChange={v => updateColor('wickDownColor', v)} />
+            <AppearanceColorRow label="Yükseliş kenarı" value={appearance.borderUpColor} onChange={v => updateColor('borderUpColor', v)} />
+            <AppearanceColorRow label="Düşüş kenarı" value={appearance.borderDownColor} onChange={v => updateColor('borderDownColor', v)} />
+          </div>
+          {onResetAppearance && (
+            <button type="button" className="quiet-button" onClick={onResetAppearance}><RotateCcw size={14} /> Renkleri varsayılana döndür</button>
+          )}
+        </>}
+
+        {tab === 'chart' && <>
+          <h3><SlidersHorizontal size={14} /> Çoklu grafik ve arayüz tercihleri</h3>
+          <label className="tv-input-check">
+            <input type="checkbox" checked={uiPrefs.panePriceBorder}
+              onChange={event => setUiPrefs?.({ ...uiPrefs, panePriceBorder: event.target.checked })} />
+            <span>Çoklu grafikte fiyat yönüne göre yeşil / kırmızı çerçeve yak</span>
+          </label>
+          <label className="tv-input-check">
+            <input type="checkbox" checked={uiPrefs.showSessionBar}
+              onChange={event => setUiPrefs?.({ ...uiPrefs, showSessionBar: event.target.checked })} />
+            <span>Hisse grafiklerinde seans açılış / kapanış kutucuklarını göster</span>
+          </label>
+          <label className="tv-input-check">
+            <input type="checkbox" checked={uiPrefs.detailedStatus}
+              onChange={event => setUiPrefs?.({ ...uiPrefs, detailedStatus: event.target.checked })} />
+            <span>Grafik altında ayrıntılı veri kaynağı ve bağlantı durumunu göster</span>
+          </label>
+          <label className="tv-input-check">
+            <input type="checkbox" checked={extendedHours}
+              onChange={event => setExtendedHours?.(event.target.checked)} />
+            <span>ABD hisselerinde seans dışı (pre/post) saatleri dahil et</span>
+          </label>
+        </>}
+
+        {tab === 'data' && <>
+          <label className="alert-form-item">Veri kaynağı <select aria-label="Veri kaynağı tercihi" value={preference} onChange={event => setPreference(event.target.value as SourcePreference)}>
+            <option value="auto">Otomatik</option><option value="live">Binance Spot</option><option value="stock">Hisse piyasaları</option><option value="lake">Crocodile arşivi</option>
+          </select></label>
+          <p className="muted">Otomatik arama, seçilen sembole uygun kaynağı kullanır.</p>
+          <p className="muted">Hisseler için canlı WebSocket akışı (Yahoo) aktif. {equityLive ? `ABD hisselerinde Alpaca ${equityLive.toUpperCase()} işlem defteri de yapılandırıldı.` : ''}</p>
+          <h3>Emir akışı</h3>
+          <div className="strategy-range">
+            <label className="alert-form-item">Delta dönemi <select value={flow.periodMinutes ?? defaultFlowOptions.periodMinutes} onChange={event => setFlow({ ...flow, periodMinutes: Number(event.target.value) })}>
+              {flowPeriods.map(({ minutes, label }) => <option value={minutes} key={minutes}>{label}</option>)}
+            </select></label>
+            <label className="alert-form-item">Fiyat kademeleri <select value={flow.levels} onChange={event => setFlow({ ...flow, levels: Number(event.target.value) })}>
+              <option value={12}>12</option><option value={16}>16</option><option value={24}>24</option><option value={48}>48</option>
+            </select></label>
+          </div>
+          <label className="alert-form-item">Arşiv sağlayıcısı <input value={flow.archiveSource} maxLength={64} placeholder="Otomatik"
+            onChange={event => setFlow({ ...flow, archiveSource: event.target.value })} /></label>
+        </>}
+
+        {tab === 'about' && <>
+          <p className="muted">Crocodile Studio {__STUDIO_VERSION__}</p>
+          <button type="button" className="quiet-button negative" onClick={() => { resetStudioStorage(); location.reload(); }}>
+            <RotateCcw size={14} /> Tüm çalışma alanı tercihlerini sıfırla
+          </button>
+          <details className="notice-details">
+            <summary>Üçüncü parti lisanslar ve bildirimler (NOTICE)</summary>
+            <pre className="notice-text">{noticeText}</pre>
+          </details>
+        </>}
+      </div>
+    </ModalDialog>
+  );
 }

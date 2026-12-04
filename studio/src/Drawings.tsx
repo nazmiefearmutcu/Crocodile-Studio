@@ -1,15 +1,10 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { createPortal } from 'react-dom';
-import {
-  ArrowDownUp, ArrowRightToLine, ArrowUpRight, ChevronRight, Circle, Crosshair, GitCommitHorizontal,
-  Grid2X2, Layers2, Magnet, MessageSquare, Minus, MoveDiagonal, MoveHorizontal, MoveVertical,
-  PencilRuler, Redo2, Repeat2, Ruler, Square, Target, Trash2, TrendingDown, TrendingUp, Triangle,
-  Type, Undo2, UnfoldVertical, Waypoints, type LucideIcon,
-} from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
+import { Trash2 } from 'lucide-react';
 import { type IChartApi, type IPrimitivePaneRenderer, type ISeriesApi, type ISeriesPrimitive, type Logical, type SeriesType, type UTCTimestamp } from 'lightweight-charts';
 import { livePrice, price, type Bar, type Drawing, type DrawingTool, type Interval, type Point } from './data';
 import { lowerBound } from './binary-search';
-import { projectedChartSteps, projectedChartTime } from './chart-time';
+import { projectedChartSteps, projectedChartTime, projectedTimeLabel } from './chart-time';
+import { drawingTools, type DrawingMode } from './SharedDrawingBar';
 import './drawings.css';
 
 type TimeContext = {
@@ -22,75 +17,41 @@ type TimeContext = {
 type Props = TimeContext & {
   chart: IChartApi;
   series: ISeriesApi<SeriesType>;
-  toolbar: HTMLDivElement;
   host: HTMLDivElement;
   drawings: Drawing[];
   onChange: (drawings: Drawing[]) => void;
+  mode: DrawingMode;
+  onModeChange: (next: DrawingMode) => void;
+  magnet: boolean;
   readOnly?: boolean;
 };
 
 type XY = { x: number; y: number };
 type Anchor = 'a' | 'b' | 'c' | 'd' | 'e';
-type Mode = 'cursor' | 'edit' | 'ruler' | DrawingTool;
-type Path = { points: XY[]; fill?: number; color?: string; closed?: boolean };
-type Tag = { at: XY; text: string; align?: CanvasTextAlign; plate?: boolean };
+type Path = { points: XY[]; fill?: number; color?: string; closed?: boolean; dash?: boolean };
+type Tag = {
+  at: XY; text: string; align?: CanvasTextAlign; plate?: boolean;
+  color?: string; fill?: string; border?: string; big?: boolean; subtext?: string;
+};
 type Geometry = { anchors: Partial<Record<Anchor, XY>>; paths: Path[]; tags: Tag[] };
-type Paint = { drawings: Drawing[]; selected?: number; preview?: Drawing; draft?: Drawing };
+type Paint = { drawings: Drawing[]; selected?: number; preview?: Drawing; draft?: Drawing; cursor?: XY };
 type Drag = { pointer: number; index: number; anchor?: Anchor; start: XY; drawing: Drawing };
 type RulerDrag = { pointer: number; start: XY; anchor: Point; finishing: boolean };
+type RulerResult = { isUp: boolean; percentText: string; detailText: string };
 
-const tools: Record<DrawingTool, { label: string; icon: LucideIcon; steps: string[]; color?: string }> = {
-  price: { label: 'Yatay çizgi', icon: Minus, steps: ['Fiyat seviyesini seç'] },
-  priceRay: { label: 'Yatay ışın', icon: ArrowRightToLine, steps: ['Başlangıç seviyesini seç'] },
-  vertical: { label: 'Dikey çizgi', icon: UnfoldVertical, steps: ['Zamanı seç'] },
-  trend: { label: 'Trend çizgisi', icon: TrendingUp, steps: ['Başlangıcı seç', 'Bitişi seç'] },
-  ray: { label: 'Trend ışını', icon: ArrowUpRight, steps: ['Başlangıcı seç', 'Yönü seç'] },
-  extended: { label: 'Sonsuz çizgi', icon: MoveDiagonal, steps: ['İlk noktayı seç', 'Yönü seç'] },
-  rect: { label: 'Dikdörtgen', icon: Square, steps: ['İlk köşeyi seç', 'Karşı köşeyi seç'], color: '#85f0d4' },
-  fib: { label: 'Fibonacci düzeltmesi', icon: Layers2, steps: ['Başlangıcı seç', 'Bitişi seç'], color: '#cba5ea' },
-  label: { label: 'Metin etiketi', icon: Type, steps: ['Etiket konumunu seç'], color: '#c2d8f4' },
-  measure: { label: 'Fiyat ve zaman aralığı', icon: Ruler, steps: ['Başlangıcı seç', 'Bitişi seç'], color: '#91bcfa' },
-  risk: { label: 'Risk / getiri', icon: Target, steps: ['Giriş seviyesini seç', 'Hedefi seç', 'Girişin karşı tarafında stop seç'], color: '#c2d8f4' },
-  channel: { label: 'Paralel kanal', icon: ArrowDownUp, steps: ['İlk noktayı seç', 'Taban çizgisinin sonunu seç', 'Paralel kenarı seç'], color: '#85f0d4' },
-  arrow: { label: 'Ok çizgisi', icon: ArrowUpRight, steps: ['Başlangıcı seç', 'Ok ucunu seç'] },
-  ellipse: { label: 'Elips', icon: Circle, steps: ['İlk köşeyi seç', 'Karşı köşeyi seç'], color: '#85f0d4' },
-  fibExtension: { label: 'Fibonacci uzatma', icon: Layers2, steps: ['Hareketin başını seç', 'Hareketin sonunu seç', 'Projeksiyon başlangıcını seç'], color: '#cba5ea' },
-  fibTime: { label: 'Fibonacci zaman bölgeleri', icon: UnfoldVertical, steps: ['Başlangıcı seç', 'İkinci zamanı seç'], color: '#cba5ea' },
-  fork: { label: 'Andrews dirgeni', icon: ArrowDownUp, steps: ['Kök noktayı seç', 'Birinci dönüşü seç', 'İkinci dönüşü seç'], color: '#91bcfa' },
-  crossLine: { label: 'Artı çizgisi', icon: Crosshair, steps: ['Fiyat ve zaman kesişimini seç'] },
-  doubleArrow: { label: 'Çift uçlu ok', icon: MoveHorizontal, steps: ['İlk ucu seç', 'İkinci ucu seç'] },
-  triangle: { label: 'Üçgen', icon: Triangle, steps: ['İlk köşeyi seç', 'İkinci köşeyi seç', 'Son köşeyi seç'], color: '#85f0d4' },
-  priceRange: { label: 'Fiyat aralığı', icon: MoveVertical, steps: ['İlk fiyatı seç', 'İkinci fiyatı seç'], color: '#91bcfa' },
-  dateRange: { label: 'Zaman aralığı', icon: MoveHorizontal, steps: ['Başlangıç mumunu seç', 'Bitiş mumunu seç'], color: '#91bcfa' },
-  longPosition: { label: 'Uzun pozisyon', icon: TrendingUp, steps: ['Giriş seviyesini seç', 'Girişin üzerinde bir hedef seç', 'Girişin altında bir stop seç'], color: '#69dbc1' },
-  shortPosition: { label: 'Kısa pozisyon', icon: TrendingDown, steps: ['Giriş seviyesini seç', 'Girişin altında bir hedef seç', 'Girişin üzerinde bir stop seç'], color: '#fa91a4' },
-  fibChannel: { label: 'Fibonacci kanalı', icon: Layers2, steps: ['Taban başlangıcını seç', 'Taban bitişini seç', 'Kanal genişliğini belirle'], color: '#cba5ea' },
-  fibFan: { label: 'Fibonacci yelpazesi', icon: Layers2, steps: ['Başlangıcı seç', 'Seviye ve zamanı seç'], color: '#cba5ea' },
-  gannBox: { label: 'Gann kutusu', icon: Grid2X2, steps: ['İlk köşeyi seç', 'Karşı köşeyi seç'], color: '#cba5ea' },
-  abcd: { label: 'ABCD formasyonu', icon: Waypoints, steps: ['A noktasını seç', 'B noktasını seç', 'C noktasını seç', 'D noktasını seç'], color: '#91bcfa' },
-  xabcd: { label: 'XABCD formasyonu', icon: Waypoints, steps: ['X noktasını seç', 'A noktasını seç', 'B noktasını seç', 'C noktasını seç', 'D noktasını seç'], color: '#91bcfa' },
-  cycleLines: { label: 'Döngü çizgileri', icon: Repeat2, steps: ['Döngü başlangıcını seç', 'Bir sonraki döngünün başlangıcını seç'], color: '#91bcfa' },
-  callout: { label: 'Açıklama balonu', icon: MessageSquare, steps: ['İşaretlenecek noktayı seç', 'Metnin konumunu seç'], color: '#c2d8f4' },
-};
-const groups: [string, DrawingTool[]][] = [
-  ['Çizgiler ve kanallar', ['trend', 'ray', 'extended', 'price', 'priceRay', 'vertical', 'crossLine', 'channel', 'fork']],
-  ['Fibonacci ve Gann', ['fib', 'fibExtension', 'fibTime', 'fibChannel', 'fibFan', 'gannBox']],
-  ['Formasyonlar ve döngüler', ['abcd', 'xabcd', 'cycleLines']],
-  ['Şekiller', ['arrow', 'doubleArrow', 'rect', 'ellipse', 'triangle']],
-  ['Ölçüm ve pozisyon', ['priceRange', 'dateRange', 'measure', 'longPosition', 'shortPosition', 'risk']],
-  ['Notlar', ['label', 'callout']],
-];
 const isTextDrawing = (tool: DrawingTool) => tool === 'label' || tool === 'callout';
 const anchorKeys: Anchor[] = ['a', 'b', 'c', 'd', 'e'];
 const levels = [0, .236, .382, .5, .618, .786, 1];
 const measurementPercent = new Intl.NumberFormat('tr-TR', {
-  minimumFractionDigits: 2, maximumFractionDigits: 8, signDisplay: 'exceptZero',
+  minimumFractionDigits: 2, maximumFractionDigits: 4, signDisplay: 'exceptZero',
 });
 const scientificPrice = new Intl.NumberFormat('tr-TR', {
   notation: 'scientific', maximumSignificantDigits: 6, signDisplay: 'exceptZero',
 });
 const font = '12px "Segoe UI Variable", "Segoe UI", sans-serif';
-const defaultColor = (tool: DrawingTool) => tools[tool]?.color ?? '#efc87c';
+const bigFont = '700 15px "Segoe UI Variable", "Segoe UI", sans-serif';
+const subFont = '11px "Segoe UI Variable", "Segoe UI", sans-serif';
+const defaultColor = (tool: DrawingTool) => drawingTools[tool]?.color ?? '#efc87c';
 const isDashed = (drawing: Drawing) => drawing.dash ?? ['price', 'fib'].includes(drawing.tool);
 const xy = (x: number, y: number): XY => ({ x, y });
 const finite = (value: number | null | undefined): value is number => value != null && Number.isFinite(value);
@@ -262,18 +223,22 @@ function duration(seconds: number) {
   }).filter(Boolean).join(' ') || '0 sn';
 }
 
-function priceChange(a: Point, b: Point) {
+export function formatMeasureParts(a: Point, b: Point) {
   const delta = b.price - a.price;
+  const isUp = delta >= 0;
   const magnitude = Math.abs(delta);
-  const change = magnitude > 0 && magnitude < 1e-10
+  const deltaText = magnitude > 0 && magnitude < 1e-10
     ? scientificPrice.format(delta)
     : (delta > 0 ? '+' : '') + (magnitude < 1 ? livePrice(delta) : price(delta));
-  const relative = a.price === 0 ? NaN : delta / a.price * 100;
-  if (!Number.isFinite(relative)) return change;
-  const percent = Math.abs(relative) > 0 && Math.abs(relative) < 1e-8
-    ? scientificPrice.format(relative)
-    : measurementPercent.format(relative);
-  return change + ' (' + percent + '%)';
+  const relative = a.price === 0 ? NaN : (delta / a.price) * 100;
+  let percentText = '';
+  if (Number.isFinite(relative)) {
+    const formatted = Math.abs(relative) > 0 && Math.abs(relative) < 1e-8
+      ? scientificPrice.format(relative)
+      : measurementPercent.format(relative);
+    percentText = `${formatted}%`;
+  }
+  return { isUp, percentText, deltaText };
 }
 
 function dateChange(chart: IChartApi, ctx: TimeContext, a: Point, b: Point) {
@@ -281,10 +246,6 @@ function dateChange(chart: IChartApi, ctx: TimeContext, a: Point, b: Point) {
   const end = logicalForTime(chart, ctx, b.time);
   const elapsed = duration(b.time - a.time);
   return start === undefined || end === undefined ? elapsed : elapsed + ' · ' + Math.round(Math.abs(end - start)) + ' mum';
-}
-
-function measureLabel(chart: IChartApi, ctx: TimeContext, a: Point, b: Point) {
-  return priceChange(a, b) + ' · ' + dateChange(chart, ctx, a, b);
 }
 
 function isPositionDrawing(tool: DrawingTool) {
@@ -303,17 +264,17 @@ function geometry(chart: IChartApi, series: ISeriesApi<SeriesType>, ctx: TimeCon
   const e = point(drawing.e);
   const line = (...points: XY[]) => paths.push({ points });
   const fillBox = (a: XY, b: XY, fill = .10, color?: string) => paths.push({ points: box(a, b), fill, color, closed: true });
-  const centeredTag = (x: number, y: number, text: string) => {
-    const margin = Math.min(width / 2, text.length * 3.5 + 4);
+  const centeredTag = (x: number, y: number, text: string, opts?: Partial<Tag>) => {
+    const margin = Math.min(width / 2, Math.max(text.length, opts?.subtext?.length ?? 0) * 3.8 + 10);
     tags.push({
-      at: xy(Math.max(margin, Math.min(width - margin, x)), Math.max(12, Math.min(height - 10, y))),
-      text, align: 'center', plate: true,
+      at: xy(Math.max(margin, Math.min(width - margin, x)), Math.max(18, Math.min(height - 16, y))),
+      text, align: 'center', plate: true, ...opts,
     });
   };
-  const doubleArrow = (start: XY, end: XY) => {
-    line(start, end);
-    line(...arrow(start, end));
-    line(...arrow(end, start));
+  const doubleArrow = (start: XY, end: XY, color?: string) => {
+    paths.push({ points: [start, end], color });
+    paths.push({ points: arrow(start, end), color });
+    paths.push({ points: arrow(end, start), color });
   };
 
   if (tool === 'crossLine') {
@@ -461,18 +422,46 @@ function geometry(chart: IChartApi, series: ISeriesApi<SeriesType>, ctx: TimeCon
           }
           break;
         }
-        case 'measure':
-          fillBox(a, b);
-          doubleArrow(a, b);
-          centeredTag((a.x + b.x) / 2, Math.min(a.y, b.y) - 11, measureLabel(chart, ctx, drawing.a, drawing.b));
+        case 'measure': {
+          const { isUp, percentText, deltaText } = formatMeasureParts(drawing.a, drawing.b);
+          const mColor = isUp ? '#69dbc1' : '#fa91a4';
+          const mFill = isUp ? '#0d2e2af2' : '#35141ef2';
+          const topY = Math.min(a.y, b.y);
+          const botY = Math.max(a.y, b.y);
+          const topPrice = Math.max(drawing.a.price, drawing.b.price);
+          const botPrice = Math.min(drawing.a.price, drawing.b.price);
+          fillBox(a, b, .17, mColor);
+          paths.push({ points: [xy(0, topY), xy(width, topY)], color: mColor, dash: true });
+          paths.push({ points: [xy(0, botY), xy(width, botY)], color: mColor, dash: true });
+          tags.push({ at: xy(width - 6, Math.max(12, topY - 10)), text: livePrice(topPrice), align: 'right', plate: true, color: mColor, fill: mFill, border: mColor });
+          tags.push({ at: xy(width - 6, Math.min(height - 12, botY + 10)), text: livePrice(botPrice), align: 'right', plate: true, color: mColor, fill: mFill, border: mColor });
+          doubleArrow(a, b, mColor);
+          centeredTag(
+            (a.x + b.x) / 2,
+            isUp ? topY - 22 : botY + 22,
+            percentText || deltaText,
+            { big: true, subtext: `${deltaText} · ${dateChange(chart, ctx, drawing.a, drawing.b)}`, color: mColor, fill: mFill, border: mColor },
+          );
           break;
+        }
         case 'priceRange': {
-          fillBox(a, b);
+          const { isUp, percentText, deltaText } = formatMeasureParts(drawing.a, drawing.b);
+          const mColor = isUp ? '#69dbc1' : '#fa91a4';
+          const mFill = isUp ? '#0d2e2af2' : '#35141ef2';
+          const topY = Math.min(a.y, b.y);
+          const botY = Math.max(a.y, b.y);
+          const topPrice = Math.max(drawing.a.price, drawing.b.price);
+          const botPrice = Math.min(drawing.a.price, drawing.b.price);
+          fillBox(a, b, .16, mColor);
+          paths.push({ points: [xy(0, topY), xy(width, topY)], color: mColor, dash: true });
+          paths.push({ points: [xy(0, botY), xy(width, botY)], color: mColor, dash: true });
+          tags.push({ at: xy(width - 6, Math.max(12, topY - 10)), text: livePrice(topPrice), align: 'right', plate: true, color: mColor, fill: mFill, border: mColor });
+          tags.push({ at: xy(width - 6, Math.min(height - 12, botY + 10)), text: livePrice(botPrice), align: 'right', plate: true, color: mColor, fill: mFill, border: mColor });
           const x = (a.x + b.x) / 2;
-          doubleArrow(xy(x, a.y), xy(x, b.y));
-          line(xy(x - 4, a.y), xy(x + 4, a.y));
-          line(xy(x - 4, b.y), xy(x + 4, b.y));
-          centeredTag(x, Math.min(a.y, b.y) - 11, priceChange(drawing.a, drawing.b));
+          doubleArrow(xy(x, a.y), xy(x, b.y), mColor);
+          centeredTag(x, isUp ? topY - 22 : botY + 22, percentText || deltaText, {
+            big: true, subtext: deltaText, color: mColor, fill: mFill, border: mColor,
+          });
           break;
         }
         case 'dateRange': {
@@ -485,17 +474,26 @@ function geometry(chart: IChartApi, series: ISeriesApi<SeriesType>, ctx: TimeCon
         case 'longPosition':
         case 'shortPosition':
         case 'risk': {
-          const target = drawing.b.price - drawing.a.price;
-          fillBox(a, b, .18, '#69dbc1');
+          const targetDelta = drawing.b.price - drawing.a.price;
+          const targetPct = drawing.a.price ? measurementPercent.format((targetDelta / drawing.a.price) * 100) + '%' : '';
+          fillBox(a, b, .20, '#69dbc1');
           if (c && drawing.c) {
-            const stop = drawing.c.price - drawing.a.price;
-            fillBox(a, xy(b.x, c.y), .16, '#fa91a4');
-            const multiple = stop ? ` · ${price(Math.abs(target / stop))}×` : '';
-            centeredTag((a.x + b.x) / 2, a.y - 11, 'Giriş ' + livePrice(drawing.a.price) + multiple);
-            centeredTag((a.x + b.x) / 2, c.y, 'Stop ' + livePrice(drawing.c.price));
+            const stopDelta = drawing.c.price - drawing.a.price;
+            const stopPct = drawing.a.price ? measurementPercent.format((stopDelta / drawing.a.price) * 100) + '%' : '';
+            fillBox(a, xy(b.x, c.y), .18, '#fa91a4');
+            const multiple = stopDelta ? ` · R:R ${price(Math.abs(targetDelta / stopDelta))}` : '';
+            const kindTag = tool === 'shortPosition' ? 'Short' : tool === 'longPosition' ? 'Long' : 'Giriş';
+            centeredTag((a.x + b.x) / 2, a.y - 12, `${kindTag} ${livePrice(drawing.a.price)}${multiple}`, {
+              color: '#ecf3fb', fill: '#122238f2', border: '#4c6788',
+            });
+            centeredTag((a.x + b.x) / 2, c.y + (c.y > a.y ? 12 : -12), `Stop ${livePrice(drawing.c.price)} ${stopPct}`, {
+              color: '#fa91a4', fill: '#35141ef2', border: '#fa91a4',
+            });
           }
-          line(a, xy(b.x, a.y));
-          centeredTag((a.x + b.x) / 2, b.y, 'Hedef ' + livePrice(drawing.b.price));
+          paths.push({ points: [a, xy(b.x, a.y)], color: '#d8e6f8' });
+          centeredTag((a.x + b.x) / 2, b.y + (b.y < a.y ? -12 : 12), `Hedef ${livePrice(drawing.b.price)} ${targetPct}`, {
+            color: '#69dbc1', fill: '#0d2e2af2', border: '#69dbc1',
+          });
           break;
         }
         case 'channel': {
@@ -560,14 +558,14 @@ function paintAnchors(context: CanvasRenderingContext2D, drawing: Drawing, frame
 
 function paintFrame(context: CanvasRenderingContext2D, drawing: Drawing, frame: Geometry, preview = false) {
   const color = drawing.color ?? defaultColor(drawing.tool);
-  const opacity = preview ? .72 : 1;
+  const opacity = preview ? .78 : 1;
   context.save();
   context.globalAlpha = opacity;
   context.lineWidth = drawing.width ?? 1;
-  context.setLineDash(preview || isDashed(drawing) ? [5, 4] : []);
   context.lineJoin = 'round';
   for (const path of frame.paths) {
     if (!path.points.length) continue;
+    context.setLineDash(path.dash || preview || isDashed(drawing) ? [5, 4] : []);
     context.beginPath();
     context.moveTo(path.points[0].x, path.points[0].y);
     for (const point of path.points.slice(1)) context.lineTo(point.x, point.y);
@@ -581,21 +579,92 @@ function paintFrame(context: CanvasRenderingContext2D, drawing: Drawing, frame: 
     context.strokeStyle = path.color ?? color;
     context.stroke();
   }
-  context.font = font;
   context.textBaseline = 'middle';
   for (const tag of frame.tags) {
     const { at, text, align = 'left' } = tag;
     context.textAlign = align;
-    if (tag.plate) {
-      const width = context.measureText(text).width;
-      const left = at.x - (align === 'right' ? width : align === 'center' ? width / 2 : 0);
-      context.fillStyle = '#101c2def';
-      context.fillRect(left - 4, at.y - 8, width + 8, 16);
+    context.font = tag.big ? bigFont : font;
+    const primaryW = context.measureText(text).width;
+    let subW = 0;
+    if (tag.subtext) {
+      context.font = subFont;
+      subW = context.measureText(tag.subtext).width;
+      context.font = tag.big ? bigFont : font;
     }
-    context.fillStyle = color;
-    context.fillText(text, at.x, at.y);
+    const maxW = Math.max(primaryW, subW);
+    const boxH = tag.subtext ? 36 : (tag.big ? 22 : 17);
+    if (tag.plate) {
+      const left = at.x - (align === 'right' ? maxW : align === 'center' ? maxW / 2 : 0);
+      context.fillStyle = tag.fill ?? '#101c2def';
+      context.fillRect(left - 6, at.y - boxH / 2, maxW + 12, boxH);
+      if (tag.border) {
+        context.setLineDash([]);
+        context.strokeStyle = tag.border;
+        context.lineWidth = 1;
+        context.strokeRect(left - 6, at.y - boxH / 2, maxW + 12, boxH);
+      }
+    }
+    context.fillStyle = tag.color ?? color;
+    if (tag.subtext) {
+      context.font = tag.big ? bigFont : font;
+      context.fillText(text, at.x, at.y - 7);
+      context.font = subFont;
+      context.fillStyle = '#d7e6f9';
+      context.fillText(tag.subtext, at.x, at.y + 9);
+    } else {
+      context.font = tag.big ? bigFont : font;
+      context.fillText(text, at.x, at.y);
+    }
   }
   if (preview || drawing.tool === 'label') paintAnchors(context, drawing, frame, 2.75);
+  context.restore();
+}
+
+function paintCrosshairGuides(
+  context: CanvasRenderingContext2D,
+  chart: IChartApi,
+  series: ISeriesApi<SeriesType>,
+  ctx: TimeContext,
+  cursor: XY,
+  width: number,
+  height: number,
+) {
+  if (cursor.x < 0 || cursor.x > width || cursor.y < 0 || cursor.y > height) return;
+  context.save();
+  context.strokeStyle = '#9bb2ce';
+  context.lineWidth = 1;
+  context.setLineDash([4, 4]);
+  context.beginPath();
+  context.moveTo(0, cursor.y);
+  context.lineTo(width, cursor.y);
+  context.moveTo(cursor.x, 0);
+  context.lineTo(cursor.x, height);
+  context.stroke();
+
+  context.setLineDash([]);
+  context.font = subFont;
+  context.textBaseline = 'middle';
+  const cursorPrice = series.coordinateToPrice(cursor.y);
+  if (finite(cursorPrice)) {
+    const pText = livePrice(cursorPrice);
+    const pw = context.measureText(pText).width;
+    context.fillStyle = '#334964';
+    context.fillRect(Math.max(0, width - pw - 10), Math.max(0, cursor.y - 9), pw + 10, 18);
+    context.fillStyle = '#f1f7ff';
+    context.textAlign = 'right';
+    context.fillText(pText, width - 4, cursor.y);
+  }
+  const cursorTime = timeAt(chart, series, ctx, cursor.x);
+  if (cursorTime !== undefined) {
+    const tText = projectedTimeLabel(cursorTime, ctx.interval, ctx.stock);
+    const tw = context.measureText(tText).width;
+    const clampedX = Math.max(tw / 2 + 6, Math.min(width - tw / 2 - 6, cursor.x));
+    context.fillStyle = '#334964';
+    context.fillRect(clampedX - tw / 2 - 5, Math.max(0, height - 18), tw + 10, 18);
+    context.fillStyle = '#f1f7ff';
+    context.textAlign = 'center';
+    context.fillText(tText, clampedX, Math.max(9, height - 9));
+  }
   context.restore();
 }
 
@@ -624,7 +693,7 @@ function hitDrawing(frame: Geometry, p: XY, textContext: CanvasRenderingContext2
   return frame.paths.some(path => pathHit(p, path)) || frame.tags.some(({ at, text, align }) => {
     const width = textContext?.measureText(text).width ?? text.length * 7;
     const left = at.x - (align === 'right' ? width : align === 'center' ? width / 2 : 0);
-    return Math.abs(at.y - p.y) <= 9 && p.x >= left - 4 && p.x <= left + width + 4;
+    return Math.abs(at.y - p.y) <= 12 && p.x >= left - 6 && p.x <= left + width + 6;
   });
 }
 
@@ -701,14 +770,14 @@ function movedDrawing(chart: IChartApi, series: ISeriesApi<SeriesType>, ctx: Tim
   return valid(next) ? next : undefined;
 }
 
-export function Drawings({ chart, series, toolbar, host, drawings, onChange, bars, interval, stock, futureSessions, readOnly = false }: Props) {
-  const [mode, setMode] = useState<Mode>('cursor');
+export function Drawings({
+  chart, series, host, drawings, onChange, mode, onModeChange, magnet,
+  bars, interval, stock, futureSessions, readOnly = false,
+}: Props) {
   const [selected, setSelected] = useState<number>();
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [magnet, setMagnet] = useState(false);
   const [anchors, setAnchors] = useState<Point[]>([]);
   const [message, setMessage] = useState<string>();
-  const [rulerLabel, setRulerLabel] = useState<string>();
+  const [rulerResult, setRulerResult] = useState<RulerResult>();
   const [labelDraft, setLabelDraft] = useState('');
   const [colorDraft, setColorDraft] = useState<string>();
   const colorTimer = useRef<number | undefined>(undefined);
@@ -723,14 +792,11 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   const drag = useRef<Drag>(undefined);
   const rulerDrag = useRef<RulerDrag>(undefined);
   const gate = useRef<HTMLDivElement>(null);
-  const menu = useRef<HTMLDivElement>(null);
-  const pickerBtn = useRef<HTMLButtonElement>(null);
   const geometryCache = useRef(new WeakMap<Drawing, { key: string; frame: Geometry }>());
-  const menuId = useId();
   const textContext = useRef<CanvasRenderingContext2D | null>(null);
   const drawing = selected === undefined ? undefined : drawings[selected];
   const active = !readOnly && mode !== 'cursor';
-  const rulerFinished = mode === 'cursor' && rulerLabel !== undefined;
+  const rulerFinished = mode === 'cursor' && rulerResult !== undefined;
 
   const primitive = useMemo<ISeriesPrimitive>(() => {
     const annotations: IPrimitivePaneRenderer = {
@@ -747,7 +813,8 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     const interaction: IPrimitivePaneRenderer = {
       draw(target) {
         target.useMediaCoordinateSpace(({ context, mediaSize: { width, height } }) => {
-          const { drawings, selected, draft, preview } = paint.current;
+          const { drawings, selected, draft, preview, cursor } = paint.current;
+          if (cursor) paintCrosshairGuides(context, chart, series, timeCtx.current, cursor, width, height);
           if (selected !== undefined && drawings[selected]) {
             const item = draft ?? drawings[selected];
             paintAnchors(context, item, geometry(chart, series, timeCtx.current, item, width, height), 4.5);
@@ -756,7 +823,6 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
         });
       },
     };
-    // The native screenshot includes the annotations but omits the interactive layer.
     const views = [{ renderer: () => annotations }, { zOrder: () => 'top' as const, renderer: () => interaction }];
     return {
       paneViews: () => views,
@@ -777,6 +843,22 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       else redraw.current = undefined;
     };
   }, [chart, series, host, primitive]);
+
+  useEffect(() => {
+    setAnchors([]);
+    setMessage(undefined);
+    if (mode !== 'edit') {
+      paint.current.selected = undefined;
+      setSelected(undefined);
+    }
+    if (mode !== 'cursor') setRulerResult(undefined);
+    paint.current.preview = undefined;
+    paint.current.draft = undefined;
+    paint.current.cursor = undefined;
+    drag.current = undefined;
+    rulerDrag.current = undefined;
+    redraw.current?.();
+  }, [mode]);
 
   useLayoutEffect(() => {
     paint.current.drawings = drawings;
@@ -828,7 +910,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   useLayoutEffect(() => {
     if (!rulerFinished) return;
     function dismissRuler() {
-      setRulerLabel(undefined);
+      setRulerResult(undefined);
       paint.current.preview = undefined;
       redraw.current?.();
     }
@@ -841,55 +923,28 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   }, [host, rulerFinished]);
 
   useEffect(() => {
-    if (!readOnly) return;
-    changeMode('cursor');
-  }, [readOnly]);
+    if (readOnly && mode !== 'cursor') onModeChange('cursor');
+  }, [readOnly, mode, onModeChange]);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    window.requestAnimationFrame(() => {
-      menu.current?.querySelector<HTMLButtonElement>('.drawing-menu button')?.focus();
-    });
-    function outside(event: globalThis.PointerEvent) {
-      if (!menu.current?.contains(event.target as Node)) setMenuOpen(false);
-    }
-    window.addEventListener('pointerdown', outside);
-    return () => window.removeEventListener('pointerdown', outside);
-  }, [menuOpen]);
+  function clearDraft() {
+    setAnchors([]);
+    setMessage(undefined);
+    setRulerResult(undefined);
+    paint.current.preview = undefined;
+    paint.current.draft = undefined;
+    paint.current.cursor = undefined;
+    drag.current = undefined;
+    rulerDrag.current = undefined;
+    redraw.current?.();
+  }
 
-  useEffect(() => {
-    if (!active && !menuOpen && !rulerFinished && selected === undefined) return;
-    function escape(event: globalThis.KeyboardEvent) {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if ((event.target as HTMLElement | null)?.closest('dialog[open], [role="dialog"]')) return;
-      if (menuOpen) {
-        setMenuOpen(false);
-        pickerBtn.current?.focus();
-      } else changeMode('cursor');
-    }
-    window.addEventListener('keydown', escape);
-    return () => window.removeEventListener('keydown', escape);
-  }, [active, menuOpen, rulerFinished, selected]);
-
-  function changeMode(next: Mode) {
-    setMode(next);
-    setMenuOpen(false);
+  function changeMode(next: DrawingMode) {
+    onModeChange(next);
     if (next !== 'edit') {
       paint.current.selected = undefined;
       setSelected(undefined);
     }
     clearDraft();
-  }
-
-  function clearDraft() {
-    setAnchors([]);
-    setMessage(undefined);
-    setRulerLabel(undefined);
-    paint.current.preview = undefined;
-    paint.current.draft = undefined;
-    drag.current = undefined;
-    rulerDrag.current = undefined;
-    redraw.current?.();
   }
 
   function select(index?: number) {
@@ -976,7 +1031,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     return xy(event.clientX - rect.left, event.clientY - rect.top);
   }
 
-  function placement(tool: DrawingTool, cursor: XY, placed = anchors) {
+  function placement(tool: DrawingTool, cursor: XY, placed = anchors): Drawing | undefined {
     const coordinatePrice = series.coordinateToPrice(cursor.y);
     const time = isPositionDrawing(tool) && placed.length === 2 ? placed[1].time : timeAt(chart, series, timeCtx.current, cursor.x);
     if (time === undefined || !finite(coordinatePrice)) return undefined;
@@ -991,6 +1046,24 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       const y = Number.isFinite(nearest) ? series.priceToCoordinate(nearest) : null;
       if (finite(y) && Math.abs(y - cursor.y) <= 15) value = nearest;
     }
+    // Single-click TradingView Long/Short position templates
+    if ((tool === 'longPosition' || tool === 'shortPosition') && placed.length === 0) {
+      const paneH = chart.paneSize(0).height || 320;
+      const topP = series.coordinateToPrice(0);
+      const botP = series.coordinateToPrice(paneH);
+      const span = finite(topP) && finite(botP) && Math.abs(topP - botP) > 0
+        ? Math.abs(topP - botP) * 0.14 : Math.max(value * 0.02, 1e-6);
+      const riskSpan = span * 0.5;
+      const rightTime = projectedChartTime(time, 14, timeCtx.current.interval, timeCtx.current.stock, timeCtx.current.futureSessions);
+      const targetPrice = tool === 'longPosition' ? value + span : Math.max(value * 0.0001, value - span);
+      const stopPrice = tool === 'longPosition' ? Math.max(value * 0.0001, value - riskSpan) : value + riskSpan;
+      return {
+        tool,
+        a: { time, price: value },
+        b: { time: rightTime, price: targetPrice },
+        c: { time: rightTime, price: stopPrice },
+      };
+    }
     return fromPoints(tool, [...placed, { time, price: value }]);
   }
 
@@ -998,7 +1071,16 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     const candidate = placement('measure', cursor, [anchor]);
     const measured = candidate?.b && valid(candidate) ? candidate : undefined;
     paint.current.preview = measured ?? fromPoints('measure', [anchor]);
-    setRulerLabel(measured?.b ? measureLabel(chart, timeCtx.current, anchor, measured.b) : undefined);
+    if (measured?.b) {
+      const { isUp, percentText, deltaText } = formatMeasureParts(anchor, measured.b);
+      setRulerResult({
+        isUp,
+        percentText: percentText || deltaText,
+        detailText: `${deltaText} · ${dateChange(chart, timeCtx.current, anchor, measured.b)}`,
+      });
+    } else {
+      setRulerResult(undefined);
+    }
     redraw.current?.();
     return Boolean(measured);
   }
@@ -1088,7 +1170,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       return point.x >= 0 && point.x <= width && point.y >= 0 && point.y <= height ? point : undefined;
     };
     const insideIgnoredUi = (target: EventTarget | null) =>
-      target instanceof Element && Boolean(target.closest('.drawing-inspector, .chart-legend, .axis-alarm, .chart-latest, button, select, input'));
+      target instanceof Element && Boolean(target.closest('.drawing-inspector, .chart-legend, .axis-alarm, .chart-latest, .chart-corner-tools, .chart-context-menu, button, select, input'));
 
     let hoverFrame = 0;
     let pendingHover: { clientX: number; clientY: number; target: EventTarget | null } | undefined;
@@ -1232,6 +1314,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     if (event.button !== 0 || event.target !== event.currentTarget || !event.isPrimary || mode === 'cursor') return;
     event.currentTarget.focus({ preventScroll: true });
     const cursor = pointInPane(event);
+    paint.current.cursor = cursor;
     if (mode === 'ruler') {
       const anchor = anchors[0] ?? placement('measure', cursor, [])?.a;
       if (!anchor) {
@@ -1261,7 +1344,8 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       return;
     }
     const next = anchorKeys.flatMap(key => candidate[key] ?? []);
-    if (next.length < tools[mode].steps.length) {
+    const isOneClickPosition = mode === 'longPosition' || mode === 'shortPosition';
+    if (!isOneClickPosition && next.length < drawingTools[mode].steps.length) {
       setAnchors(next);
       setMessage(undefined);
       paint.current.preview = candidate;
@@ -1277,9 +1361,11 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   function pointerMove(event: PointerEvent<HTMLDivElement>) {
     if (event.target !== event.currentTarget || !event.isPrimary || mode === 'cursor') return;
     const cursor = pointInPane(event);
+    paint.current.cursor = cursor;
     if (mode === 'ruler') {
       const anchor = rulerDrag.current?.anchor ?? anchors[0];
       if (anchor) rulerPreview(anchor, cursor);
+      else redraw.current?.();
       return;
     }
     if (mode === 'edit') {
@@ -1291,6 +1377,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       } else {
         const match = hit(cursor);
         event.currentTarget.style.cursor = match?.anchor ? 'crosshair' : match ? 'grab' : 'default';
+        redraw.current?.();
       }
       return;
     }
@@ -1311,7 +1398,8 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
       const dragged = Math.hypot(cursor.x - gesture.start.x, cursor.y - gesture.start.y) >= 4;
       if ((dragged || gesture.finishing) && rulerPreview(gesture.anchor, cursor)) {
         setAnchors([]);
-        setMode('cursor');
+        paint.current.cursor = undefined;
+        onModeChange('cursor');
       }
       return;
     }
@@ -1330,18 +1418,21 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   }
 
   function pointerLeave() {
-    if (mode === 'cursor' || mode === 'edit') return;
+    paint.current.cursor = undefined;
+    if (mode === 'cursor' || mode === 'edit') {
+      redraw.current?.();
+      return;
+    }
     if (mode === 'ruler') {
       if (rulerDrag.current) return;
-      setRulerLabel(undefined);
+      setRulerResult(undefined);
     }
     paint.current.preview = anchors.length ? fromPoints(mode === 'ruler' ? 'measure' : mode, anchors) : undefined;
     redraw.current?.();
   }
 
   if (readOnly) return null;
-  const currentTool = mode === 'cursor' || mode === 'edit' || mode === 'ruler' ? undefined : tools[mode];
-  const ToolIcon = currentTool?.icon ?? PencilRuler;
+  const currentTool = mode === 'cursor' || mode === 'edit' || mode === 'ruler' ? undefined : drawingTools[mode];
   const inspector = (mode === 'edit' || (mode === 'cursor' && selected !== undefined && !!drawing)) && <div
     className={`drawing-inspector${mode === 'cursor' ? ' drawing-inspector-floating' : ''}`}
     onPointerDown={event => event.stopPropagation()}
@@ -1349,7 +1440,7 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
     onContextMenu={event => event.stopPropagation()}>
     <select aria-label="Düzenlenecek çizim" value={selected ?? ''} onChange={event => select(event.target.value === '' ? undefined : Number(event.target.value))}>
       <option value="">Çizim seç</option>
-      {drawings.map((item, index) => <option key={index} value={index}>{tools[item.tool]?.label ?? 'Çizim'} {index + 1}</option>)}
+      {drawings.map((item, index) => <option key={index} value={index}>{drawingTools[item.tool]?.label ?? 'Çizim'} {index + 1}</option>)}
     </select>
     {drawing && selected !== undefined && <>
       <input className="drawing-color" type="color" title="Çizim rengi" aria-label="Çizim rengi" value={colorDraft ?? drawing.color ?? defaultColor(drawing.tool)} onChange={event => {
@@ -1385,42 +1476,17 @@ export function Drawings({ chart, series, toolbar, host, drawings, onChange, bar
   </div>;
 
   return <>
-    {createPortal(<div className="drawing-dock" aria-label="Çizim araçları" onKeyDown={shortcuts} onContextMenu={event => event.stopPropagation()}>
-      <button className={`tool ${mode === 'cursor' ? 'active' : ''}`} type="button" aria-pressed={mode === 'cursor'} onClick={() => changeMode('cursor')} title="İmleç (Esc)" aria-label="İmleç"><Crosshair size={17} /></button>
-      <div className="drawing-picker" ref={menu}>
-        <button ref={pickerBtn} className={`tool ${currentTool || menuOpen ? 'active' : ''}`} type="button" aria-expanded={menuOpen} aria-controls={menuId} onClick={() => setMenuOpen(open => !open)} title={currentTool?.label ?? 'Çizim araçları'} aria-label="Çizim araçlarını aç"><ToolIcon size={17} /><ChevronRight size={8} className="drawing-picker-arrow" /></button>
-        {menuOpen && <div className="drawing-menu" id={menuId} role="group" aria-label="Çizim türleri">
-          {groups.map(([name, keys]) => <div key={name} role="group" aria-label={name}>
-            <strong>{name}</strong>
-            {keys.map(key => {
-              const { label, icon: Icon } = tools[key];
-              return <button type="button" key={key} aria-pressed={key === mode} onClick={() => changeMode(key)}><Icon size={15} /><span>{label}</span></button>;
-            })}
-          </div>)}
-        </div>}
-      </div>
-      <div className="drawing-quick-measures" role="group" aria-label="Hızlı ölçüm">
-        <button className={mode === 'ruler' ? 'tool active' : 'tool'} type="button" aria-pressed={mode === 'ruler'}
-          title="Cetvel · fiyat ve zamanı ölç" aria-label="Cetvel" onClick={() => changeMode(mode === 'ruler' ? 'cursor' : 'ruler')}><Ruler size={17} /></button>
-        <button className={mode === 'priceRange' ? 'tool active' : 'tool'} type="button" aria-pressed={mode === 'priceRange'}
-          title="Fiyat ölçümü · grafiğe kaydet" aria-label="Fiyat ölçümü" onClick={() => changeMode(mode === 'priceRange' ? 'cursor' : 'priceRange')}><MoveVertical size={17} /></button>
-      </div>
-      <button className={`tool ${magnet ? 'active' : ''}`} type="button" aria-pressed={magnet}
-        title="Mum fiyatına yakala" aria-label="Mum fiyatına yakala" onClick={() => setMagnet(on => !on)}><Magnet size={17} /></button>
-      <button className={`tool ${mode === 'edit' ? 'active' : ''}`} type="button" aria-pressed={mode === 'edit'} disabled={!drawings.length} onClick={() => changeMode(mode === 'edit' ? 'cursor' : 'edit')} title="Çizimleri düzenle" aria-label="Çizimleri düzenle"><GitCommitHorizontal size={18} /></button>
-      <div className="drawing-tool-rule" />
-      <button className="tool" type="button" onClick={() => stepHistory('undo')} disabled={!history.undo.length} title="Çizim işlemini geri al" aria-label="Çizim işlemini geri al"><Undo2 size={17} /></button>
-      <button className="tool" type="button" onClick={() => stepHistory('redo')} disabled={!history.redo.length} title="Çizim işlemini yinele" aria-label="Çizim işlemini yinele"><Redo2 size={17} /></button>
-    </div>, toolbar)}
-    {rulerFinished && <div className="drawing-tip drawing-ruler-result drawing-ruler-finished" role="status">
-      <strong>Cetvel</strong><span>{rulerLabel}</span>
+    {rulerFinished && rulerResult && <div className={`drawing-tip drawing-ruler-result drawing-ruler-finished ${rulerResult.isUp ? 'is-up' : 'is-down'}`} role="status">
+      <strong className="ruler-big-pct">{rulerResult.percentText}</strong><span>{rulerResult.detailText}</span>
     </div>}
     {mode === 'cursor' && inspector}
     {active && <div ref={gate} tabIndex={-1} className={`drawing-gate${mode === 'edit' ? ' drawing-gate-edit' : ''}`} aria-label="Grafik çizim alanı"
       onKeyDown={shortcuts} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerLeave={pointerLeave} onPointerUp={event => pointerEnd(event, true)} onPointerCancel={event => pointerEnd(event, false)} onLostPointerCapture={event => pointerEnd(event, false)}>
       {currentTool && <div className="drawing-tip" role="status"><strong>{currentTool.label}</strong><span>{message ?? currentTool.steps[anchors.length]}</span></div>}
-      {mode === 'ruler' && <div className="drawing-tip drawing-ruler-result" role="status" aria-live="off">
-        <strong>Cetvel</strong><span>{rulerLabel ?? message ?? (anchors.length ? 'Bitişi seç' : 'Sürükle veya iki nokta seç')}</span>
+      {mode === 'ruler' && <div className={`drawing-tip drawing-ruler-result ${rulerResult ? (rulerResult.isUp ? 'is-up' : 'is-down') : ''}`} role="status" aria-live="off">
+        {rulerResult
+          ? <><strong className="ruler-big-pct">{rulerResult.percentText}</strong><span>{rulerResult.detailText}</span></>
+          : <><strong>Cetvel</strong><span>{message ?? (anchors.length ? 'Bitişi seç' : 'Sürükle veya iki nokta seç')}</span></>}
       </div>}
       {mode === 'edit' && inspector}
     </div>}

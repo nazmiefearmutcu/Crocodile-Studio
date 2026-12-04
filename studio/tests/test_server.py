@@ -416,7 +416,9 @@ def test_server_main_cli_paths(
 
 
 @pytest.mark.asyncio
-async def test_server_missing_asset_and_delta_validation(client: TestClient[Any, Any]) -> None:
+async def test_server_missing_asset_and_delta_validation(
+    client: TestClient[Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert (await client.get("/assets/missing.js")).status == 404
     assert (await client.get("/favicon.svg")).status == 200
     assert (await client.get("/api/volume-delta?symbol=THYAO@XIST&start=10&end=5")).status == 400
@@ -425,3 +427,73 @@ async def test_server_missing_asset_and_delta_validation(client: TestClient[Any,
     assert (await client.get(f"/api/symbols?q={'a' * 65}")).status == 400
     assert (await client.post("/api/strategy", json={"mode": "live"})).status == 400
     assert (await client.post("/api/alerts", json={"name": ""})).status == 400
+
+    # /api/bars?full=1 forwards full=True when before is omitted and False when before is set
+    market = client.app[server.MARKET]
+    bars_mock = AsyncMock(return_value={"symbol": "binance:BTCUSDT", "bars": []})
+    monkeypatch.setattr(market, "bars", bars_mock)
+    assert (
+        await client.get("/api/bars?mode=live&symbol=binance:BTCUSDT&interval=1d&full=1")
+    ).status == 200
+    assert bars_mock.await_args is not None
+    assert bars_mock.await_args.kwargs["full"] is True
+    assert (
+        await client.get(
+            "/api/bars?mode=live&symbol=binance:BTCUSDT&interval=1d&before=1700000000&full=1"
+        )
+    ).status == 200
+    assert bars_mock.await_args is not None
+    assert bars_mock.await_args.kwargs["full"] is False
+
+    # Pre-1970 start timestamp on /api/volume-delta is accepted cleanly (no 400)
+    monkeypatch.setattr(
+        server,
+        "stock_volume_delta",
+        AsyncMock(return_value={"symbol": "NVDA", "interval": "1d", "bars": []}),
+    )
+    pre_delta = await client.get(
+        "/api/volume-delta?symbol=NVDA&interval=1d&start=-252374400&end=1700000000"
+    )
+    assert pre_delta.status == 200
+
+    # /api/orderflow forwards interval and full for stocks, rejects unsupported intervals
+    flow_mock = AsyncMock(
+        return_value={
+            "symbol": "NVDA",
+            "interval": "1d",
+            "full": True,
+            "deltaBars": [],
+            "trades": [],
+            "rangeProfile": [],
+        }
+    )
+    monkeypatch.setattr(server, "stock_orderflow", flow_mock)
+    bad_flow = await client.get("/api/orderflow?mode=stock&symbol=NVDA&interval=4h")
+    assert bad_flow.status == 400
+    ok_flow = await client.get("/api/orderflow?mode=stock&symbol=NVDA&interval=1d&full=1")
+    assert ok_flow.status == 200
+    assert flow_mock.await_args is not None
+    assert flow_mock.await_args.kwargs == {"interval": "1d", "full": True}
+
+    # Gzip compression automatically enabled for JSON responses > 4096 bytes
+    large_bars = [
+        {
+            "time": 1700000000 + i * 60,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.5,
+            "volume": 10.0,
+        }
+        for i in range(120)
+    ]
+    monkeypatch.setattr(
+        market, "bars", AsyncMock(return_value={"symbol": "binance:BTCUSDT", "bars": large_bars})
+    )
+    gz_resp = await client.get(
+        "/api/bars?mode=live&symbol=binance:BTCUSDT&interval=1m",
+        headers={"Accept-Encoding": "gzip"},
+    )
+    assert gz_resp.status == 200
+    assert gz_resp.headers.get("Content-Encoding") == "gzip"
+    assert len((await gz_resp.json())["bars"]) == 120

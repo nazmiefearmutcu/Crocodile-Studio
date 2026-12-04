@@ -72,7 +72,7 @@ export function projectedChartSteps(anchor: number, targetTime: number, interval
 }
 
 export function projectedTimeLabel(time: number, interval: Interval, stock: boolean) {
-  if (interval === '1d' && stock) return sessionDate.format(time * 1000);
+  if ((interval === '1d' || interval === '1w') && stock) return sessionDate.format(time * 1000);
   return interval === '1s' ? fullSeconds.format(time * 1000) : timestamp(time);
 }
 

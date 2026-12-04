@@ -1,12 +1,12 @@
 # Crocodile Studio & Engine
 
-**Crocodile Studio (`0.16.0`)** is a native Windows desktop market terminal (with Edge WebView2) and charting suite built on the **Crocodile Engine (`0.6.0`)** and [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/).
+**Crocodile Studio (`0.17.0`)** is a native Windows desktop market terminal (with Edge WebView2) and charting suite built on the **Crocodile Engine (`0.6.0`)** and [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/).
 
 ## Download & Run (Windows Desktop App)
 
 Download the standalone single-file desktop application from the [GitHub Releases](https://github.com/nazmiefearmutcu/Crocodile-Studio/releases) page:
 
-- **`Crocodile-Studio-0.16.0-win64.exe`** — no Python, Node.js, or manual setup required.
+- **`Crocodile-Studio-0.17.0-win64.exe`** — no Python, Node.js, or manual setup required.
 - Double-clicking launches **Crocodile Studio** directly in its own native desktop window (no browser tab or terminal window).
 - Optional `--headless` launches the local backend server only (`http://127.0.0.1:8787/`).
 - User settings, watchlists, drawings, and local state are saved under `%LOCALAPPDATA%\Crocodile Studio`.
@@ -14,10 +14,10 @@ Download the standalone single-file desktop application from the [GitHub Release
 
 ## Studio Highlights
 
-- **Real-time streaming:** Low-latency Binance WebSocket crypto feeds and live Yahoo Finance stock/BIST streaming (`/api/stock-stream`).
-- **Charting & Indicators:** 63 technical indicators, multi-pane layouts, interactive drawing tools, and extended-hours session visibility.
-- **Market Scanner & Order Flow:** Unified watchlist, rapid ticker search, market overview, and depth/flow views.
-- **Alerts & Strategy Backtesting:** Indicator-based alerts and local historical strategy simulation.
+- **Full Birth History & Fast Stock CVD:** Parallelized full-history bar backfills back to asset listing dates (including pre-1970 indices), gzip JSON compression, and full-history multi-interval stock order-flow / cumulative delta (`CVD`).
+- **Mixed Multi-Chart Workspace & Bulk Controls:** Open stocks, BIST equities, ETFs, and crypto pairs side-by-side in 1–16 panes with fixed unified watchlists, drag-and-drop placement, top bulk interval & stream toggles, and toggleable up/down pane borders.
+- **18 Chart Types, Shared Drawing Bar & Session Pills:** 18 chart styles, price-axis wheel scaling, canvas right-click menu, full chart/candle/indicator color customization, workspace-wide drawing rail with 1-click Long/Short positions and directional `%` ruler, plus current/next market session open-close countdown pills.
+- **Categorized Volume-Sorted Symbol Picker & Scanner:** Instant-focus ticker dialog grouped by market (Crypto, US Equities, BIST, Global Exchanges, ETFs) with crisp SVG ticker emblems and streamlined Alerts & 4-tab Settings.
 - See [`studio/README.md`](studio/README.md) for Studio build and CLI options (`--headless`, `--port`, `--state-dir`, `--debug`).
 
 ---

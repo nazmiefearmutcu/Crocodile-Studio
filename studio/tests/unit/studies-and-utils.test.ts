@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { projectedChartSteps, projectedChartTime } from '../../src/chart-time';
+import { projectedChartSteps, projectedChartTime, projectedTimeLabel } from '../../src/chart-time';
 import type { Bar } from '../../src/data';
 import { binanceSpot, feedLabel, sameFeed, type FeedIdentity } from '../../src/feed-identity';
 import { LiveStudyProjection } from '../../src/live-studies';
@@ -69,6 +69,10 @@ test('projectedChartTime and projectedChartSteps skip weekends on stock daily ch
   const sessions = [friday, monday, tuesday, thursday];
   assert.equal(projectedChartTime(tuesday, 1, '1d', true, sessions), thursday);
   assert.equal(projectedChartSteps(tuesday, thursday, '1d', true, sessions), 1);
+
+  // Stock weekly labels format as UTC calendar dates including pre-1970 timestamps
+  assert.equal(projectedTimeLabel(monday, '1w', true), '30.11.2026');
+  assert.equal(projectedTimeLabel(Math.floor(Date.UTC(1927, 11, 30) / 1000), '1d', true), '30.12.1927');
 });
 
 test('strategy presets serialize cleanly to API rule payloads', () => {

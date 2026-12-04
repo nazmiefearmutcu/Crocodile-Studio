@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { findBarIndex, findByTime, lowerBound } from '../../src/binary-search';
-import { amount, barsUrl, livePrice, percent, price, shortSymbol, timestamp } from '../../src/data';
+import { amount, barsUrl, inferSymbolMode, livePrice, percent, price, shortSymbol, stockIntervals, timestamp, wantsFullHistory, type Bar, type ChartType, type Interval, type Mode, type SessionSchedule } from '../../src/data';
+
+type TestSlot = { symbol: string; interval: Interval; mode?: Mode };
+type TestPreset = { name: string; mode: Mode; layout: 1 | 2 | 4 | 8 | 16; slots: TestSlot[] };
+import { chartTypeGroups, chartTypes, isTransformedChartType, transformSeriesData } from '../../src/chart-series';
+import { CHART_APPEARANCE_PRESETS, DEFAULT_CHART_APPEARANCE, DEFAULT_UI_PREFERENCES } from '../../src/chart-theme';
+import { formatMeasureParts } from '../../src/Drawings';
+import { formatSessionClock, formatSessionCountdown, formatSessionDayTag, resolveSessionWindows } from '../../src/stock-sessions';
 import { createStudyInstance } from '../../src/indicators/types';
 import { INDICATOR_MAP } from '../../src/indicators/catalog';
 import { resetStudioStorage, SHARED_STORAGE_KEYS, validateStored } from '../../src/storage-validators';
@@ -16,15 +23,26 @@ test('validateStored validates and sanitizes all 17+ storage keys', () => {
   assert.equal(validateStored('layout', 4, 1), 4);
   assert.equal(validateStored('layout', 999, 1), 1);
 
-  const slotFallback = [{ symbol: 'binance:BTCUSDT', interval: '1h' }];
+  const slotFallback: TestSlot[] = [{ symbol: 'binance:BTCUSDT', interval: '1h', mode: 'live' }];
   const cleanSlots = validateStored(
     'live-slots',
     [{ symbol: 'binance:ETHUSDT', interval: '15m' }, { symbol: '', interval: '1m' }, { symbol: 'X', interval: 'bad' }],
     slotFallback,
   );
-  assert.deepEqual(cleanSlots, [{ symbol: 'binance:ETHUSDT', interval: '15m' }]);
+  assert.deepEqual(cleanSlots, [{ symbol: 'binance:ETHUSDT', interval: '15m', mode: 'live' }]);
   assert.deepEqual(validateStored('stock-slots', 'not-an-array', slotFallback), slotFallback);
   assert.deepEqual(validateStored('lake-slots', [], slotFallback), slotFallback);
+  assert.deepEqual(
+    validateStored('slots', [
+      { symbol: 'NVDA', interval: '1d', mode: 'stock' },
+      { symbol: 'binance:BTCUSDT', interval: '1h' },
+    ], slotFallback),
+    [
+      { symbol: 'NVDA', interval: '1d', mode: 'stock' },
+      { symbol: 'binance:BTCUSDT', interval: '1h', mode: 'live' },
+    ],
+  );
+  assert.deepEqual(validateStored('watch', ['NVDA', 'binance:BTCUSDT', 'NVDA'], []), ['NVDA', 'binance:BTCUSDT']);
 
   assert.deepEqual(validateStored('watch-live', ['NVDA', 'NVDA', '\x00bad', 'AAPL'], []), ['NVDA', 'AAPL']);
   assert.deepEqual(validateStored('watch-stock', { bad: true }, ['MSFT']), ['MSFT']);
@@ -35,7 +53,7 @@ test('validateStored validates and sanitizes all 17+ storage keys', () => {
     { name: '', mode: 'live', layout: 2, slots: [{ symbol: 'binance:BTCUSDT', interval: '1h' }] },
     { name: 'BadLayout', mode: 'live', layout: 7, slots: [{ symbol: 'binance:BTCUSDT', interval: '1h' }] },
   ], []);
-  assert.deepEqual(presets, [{ name: 'Desk 1', mode: 'live', layout: 2, slots: [{ symbol: 'binance:BTCUSDT', interval: '1h' }] }]);
+  assert.deepEqual(presets, [{ name: 'Desk 1', mode: 'live', layout: 2, slots: [{ symbol: 'binance:BTCUSDT', interval: '1h', mode: 'live' }] }]);
 
   const drawings = validateStored<Record<string, unknown[]>>('drawings', {
     'live:binance:BTCUSDT': [
@@ -138,4 +156,159 @@ test('data formatters and barsUrl handle bounds and symbols safely', () => {
   assert.ok(url.includes('before=1700000000'));
   assert.ok(!url.includes('includeOpen=1'));
   assert.ok(url.includes('extended=1'));
+  assert.ok(!url.includes('full=1'));
+
+  const fullHead = barsUrl('stock', 'NVDA', '1d', undefined, 650, true, true, true);
+  assert.ok(fullHead.includes('full=1'));
+  assert.ok(!barsUrl('stock', 'NVDA', '1d', 1700000000, 650, false, true, true).includes('full=1'));
+
+  assert.ok(stockIntervals.includes('1w'));
+  assert.equal(wantsFullHistory('stock', '1d'), true);
+  assert.equal(wantsFullHistory('stock', '1w'), true);
+  assert.equal(wantsFullHistory('stock', '1m'), true);
+  assert.equal(wantsFullHistory('lake', '1m'), true);
+  assert.equal(wantsFullHistory('live', '1d'), true);
+  assert.equal(wantsFullHistory('live', '1w'), true);
+  assert.equal(wantsFullHistory('live', '1h'), false);
+});
+
+test('resolveSessionWindows and session formatting helpers handle extended, breaks, closed weekends, and DST-safe midnight', () => {
+  const usSchedule: SessionSchedule = {
+    timeZone: 'America/New_York',
+    venue: 'XNAS',
+    hasExtended: true,
+    windows: [
+      { session: 'overnight', start: Date.UTC(2026, 11, 4, 1, 0) / 1000, end: Date.UTC(2026, 11, 4, 9, 0) / 1000 },
+      { session: 'pre', start: Date.UTC(2026, 11, 4, 9, 0) / 1000, end: Date.UTC(2026, 11, 4, 14, 30) / 1000 },
+      { session: 'regular', start: Date.UTC(2026, 11, 4, 14, 30) / 1000, end: Date.UTC(2026, 11, 4, 21, 0) / 1000 },
+      { session: 'post', start: Date.UTC(2026, 11, 4, 21, 0) / 1000, end: Date.UTC(2026, 11, 5, 1, 0) / 1000 },
+      { session: 'regular', start: Date.UTC(2026, 11, 7, 14, 30) / 1000, end: Date.UTC(2026, 11, 7, 21, 0) / 1000 },
+    ],
+  };
+
+  // Pre-market with extended on -> current=pre, next=regular today
+  const inPre = Date.UTC(2026, 11, 4, 11, 0) / 1000;
+  const preRes = resolveSessionWindows(usSchedule, inPre, { extended: true, includeOvernight: false });
+  assert.equal(preRes?.current?.session, 'pre');
+  assert.equal(preRes?.next?.session, 'regular');
+  assert.equal(preRes?.next?.start, Date.UTC(2026, 11, 4, 14, 30) / 1000);
+
+  // Regular with extended off -> current=regular, next=next day regular
+  const inReg = Date.UTC(2026, 11, 4, 16, 0) / 1000;
+  const regNoExt = resolveSessionWindows(usSchedule, inReg, { extended: false, includeOvernight: false });
+  assert.equal(regNoExt?.current?.session, 'regular');
+  assert.equal(regNoExt?.next?.start, Date.UTC(2026, 11, 7, 14, 30) / 1000);
+
+  // Regular with extended on -> next=post today
+  const regExt = resolveSessionWindows(usSchedule, inReg, { extended: true, includeOvernight: false });
+  assert.equal(regExt?.next?.session, 'post');
+  assert.equal(regExt?.nextRegular?.start, Date.UTC(2026, 11, 7, 14, 30) / 1000);
+
+  // Overnight gated by includeOvernight
+  const inNight = Date.UTC(2026, 11, 4, 3, 0) / 1000;
+  assert.equal(resolveSessionWindows(usSchedule, inNight, { extended: true, includeOvernight: false })?.current, null);
+  assert.equal(resolveSessionWindows(usSchedule, inNight, { extended: true, includeOvernight: true })?.current?.session, 'overnight');
+
+  // Tokyo break window skips break when picking next session
+  const tokyoSchedule: SessionSchedule = {
+    timeZone: 'Asia/Tokyo',
+    venue: 'XJPX',
+    hasExtended: false,
+    windows: [
+      { session: 'regular', start: Date.UTC(2026, 11, 4, 0, 0) / 1000, end: Date.UTC(2026, 11, 4, 2, 30) / 1000 },
+      { session: 'break', start: Date.UTC(2026, 11, 4, 2, 30) / 1000, end: Date.UTC(2026, 11, 4, 3, 30) / 1000 },
+      { session: 'regular', start: Date.UTC(2026, 11, 4, 3, 30) / 1000, end: Date.UTC(2026, 11, 4, 6, 30) / 1000 },
+    ],
+  };
+  const inBreak = Date.UTC(2026, 11, 4, 3, 0) / 1000;
+  const breakRes = resolveSessionWindows(tokyoSchedule, inBreak, { extended: false, includeOvernight: false });
+  assert.equal(breakRes?.current?.session, 'break');
+  assert.equal(breakRes?.next?.session, 'regular');
+  assert.equal(breakRes?.next?.start, Date.UTC(2026, 11, 4, 3, 30) / 1000);
+
+  // Fallback bounds & expired schedule
+  const fbNow = Date.UTC(2026, 11, 4, 10, 0) / 1000;
+  assert.equal(resolveSessionWindows(undefined, fbNow, {
+    extended: false, includeOvernight: false, fallbackBounds: { start: fbNow - 600, end: fbNow + 600 },
+  })?.current?.session, 'regular');
+  assert.equal(resolveSessionWindows(undefined, fbNow, {
+    extended: false, includeOvernight: false, fallbackBounds: { start: fbNow + 600, end: fbNow + 1200 },
+  })?.next?.start, fbNow + 600);
+  assert.equal(resolveSessionWindows(usSchedule, Date.UTC(2026, 11, 10, 0, 0) / 1000, { extended: true, includeOvernight: true }), null);
+
+  // Formatting checks with explicit timeZone
+  assert.equal(formatSessionClock(Date.UTC(2026, 11, 4, 21, 0) / 1000, 'Europe/Istanbul'), '00:00');
+  assert.equal(formatSessionDayTag(Date.UTC(2026, 11, 4, 20, 0) / 1000, Date.UTC(2026, 11, 4, 10, 0) / 1000, 'UTC'), null);
+  assert.equal(formatSessionDayTag(Date.UTC(2026, 11, 5, 10, 0) / 1000, Date.UTC(2026, 11, 4, 10, 0) / 1000, 'UTC'), 'Yarın');
+  assert.equal(formatSessionDayTag(Date.UTC(2027, 0, 1, 10, 0) / 1000, Date.UTC(2026, 11, 31, 10, 0) / 1000, 'UTC'), 'Yarın');
+  assert.match(formatSessionDayTag(Date.UTC(2026, 11, 7, 10, 0) / 1000, Date.UTC(2026, 11, 4, 10, 0) / 1000, 'UTC') ?? '', /7 Ara/);
+
+  assert.equal(formatSessionCountdown(0), '0 sn');
+  assert.equal(formatSessionCountdown(45), '45 sn');
+  assert.equal(formatSessionCountdown(25 * 60), '25 dk');
+  assert.equal(formatSessionCountdown(3600), '1 sa');
+  assert.equal(formatSessionCountdown(3900), '1 sa 5 dk');
+  assert.equal(formatSessionCountdown(48 * 3600), '2 gün');
+  assert.equal(formatSessionCountdown(51 * 3600), '2 gün 3 sa');
+});
+
+test('chart appearance, ui prefs, presets, chart types, inferSymbolMode, and formatMeasureParts', () => {
+  assert.equal(inferSymbolMode('binance:BTCUSDT'), 'live');
+  assert.equal(inferSymbolMode('NVDA'), 'stock');
+  assert.equal(inferSymbolMode('THYAO@XIST'), 'stock');
+
+  assert.equal(validateStored('chart-type', 'renko', 'candles'), 'renko');
+  assert.equal(validateStored('chart-type', 'rangeBars', 'candles'), 'rangeBars');
+  assert.equal(validateStored('chart-type', 'unknown-type', 'candles'), 'candles');
+
+  const app = validateStored('chart-appearance', { background: '#112233', upColor: 'invalid' }, DEFAULT_CHART_APPEARANCE);
+  assert.equal(app.background, '#112233');
+  assert.equal(app.upColor, DEFAULT_CHART_APPEARANCE.upColor);
+
+  const prefs = validateStored('ui-prefs', { panePriceBorder: false, detailedStatus: true }, DEFAULT_UI_PREFERENCES);
+  assert.equal(prefs.panePriceBorder, false);
+  assert.equal(prefs.detailedStatus, true);
+
+  const mixedPreset = validateStored<TestPreset[]>('presets', [{
+    name: 'Karışık 2',
+    mode: 'stock',
+    layout: 2,
+    slots: [
+      { symbol: 'NVDA', interval: '1d', mode: 'stock' },
+      { symbol: 'binance:BTCUSDT', interval: '1h', mode: 'live' },
+    ],
+  }], []);
+  assert.equal(mixedPreset.length, 1);
+  assert.equal(mixedPreset[0].slots[0].mode, 'stock');
+  assert.equal(mixedPreset[0].slots[1].mode, 'live');
+
+  // Unparenthesized percentage in ruler & directional polarity
+  const up = formatMeasureParts({ time: 100, price: 100 }, { time: 200, price: 125 });
+  assert.equal(up.isUp, true);
+  assert.ok(!up.percentText.includes('(') && !up.percentText.includes(')'));
+  assert.ok(up.percentText.includes('%'));
+
+  const down = formatMeasureParts({ time: 100, price: 100 }, { time: 200, price: 80 });
+  assert.equal(down.isUp, false);
+  assert.ok(!down.percentText.includes('(') && !down.percentText.includes(')'));
+  assert.ok(down.percentText.includes('-20'));
+
+  // All 18 chart types transform sample OHLCV bars cleanly
+  const sampleBars: Bar[] = Array.from({ length: 24 }, (_, idx) => ({
+    time: 1700000000 + idx * 3600,
+    open: 100 + idx * 1.2,
+    high: 104 + idx * 1.3,
+    low: 98 + idx * 1.1,
+    close: 102 + idx * 1.25 + (idx % 3 === 0 ? -2.5 : 1.5),
+    volume: 1000 + idx * 120,
+  }));
+  const allTypes = Object.keys(chartTypes) as ChartType[];
+  assert.equal(allTypes.length, 18);
+  assert.equal(chartTypeGroups.reduce((acc, g) => acc + g.items.length, 0), 18);
+  for (const kind of allTypes) {
+    const transformed = transformSeriesData(sampleBars, kind, CHART_APPEARANCE_PRESETS.midnight.values);
+    assert.ok(transformed.length > 0, `expected non-empty series for ${kind}`);
+  }
+  assert.equal(isTransformedChartType('heikin'), true);
+  assert.equal(isTransformedChartType('candles'), false);
 });

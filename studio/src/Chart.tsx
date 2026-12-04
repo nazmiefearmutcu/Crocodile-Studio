@@ -1,31 +1,28 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
-  AreaSeries, BarSeries, CandlestickSeries, HistogramSeries,
   LineSeries, LineStyle, PriceScaleMode, createChart,
   type IChartApi, type IPaneApi, type IPriceLine, type ISeriesApi, type MouseEventParams, type SeriesType, type Time, type UTCTimestamp,
+  HistogramSeries,
 } from 'lightweight-charts';
-import { ChevronsRight, ImageDown, Maximize, Plus } from 'lucide-react';
+import { BellPlus, ChevronsRight, ImageDown, Maximize, Palette, RotateCcw, Scan, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { findBarIndex } from './binary-search';
-import { baseChartOptions } from './chart-theme';
+import { applySeriesAppearance, buildMainSeries, chartTypes, isTransformedChartType, singlePointForType, transformSeriesData } from './chart-series';
+import { baseChartOptions, DEFAULT_CHART_APPEARANCE, type ChartAppearance } from './chart-theme';
 import { livePrice, price, type Bar, type ChartType, type Drawing, type Interval } from './data';
 import { localChartTick, projectedChartTime, projectedTimeLabel } from './chart-time';
+import type { DrawingMode } from './SharedDrawingBar';
 import { sessionLabels, StockSessionShading } from './stock-sessions';
 import { ChartIndicators, IndicatorLegends, OverlayIndicatorValues, type DeltaPane } from './chart-indicators';
 import { StudyComputeCache } from './indicators/compute';
 import { hexToRgba, type StudyInstance } from './indicators/types';
 
+export { chartTypes };
 const Drawings = lazy(() => import('./Drawings').then(module => ({ default: module.Drawings })));
 
 const up = '#4ec7ae';
 const down = '#ef7987';
 const seriesOptions = { priceLineVisible: false, lastValueVisible: false };
 const time = (value: number) => value as UTCTimestamp;
-
-function pricePoint(bar: Bar, type: ChartType) {
-  const t = time(bar.time);
-  return type === 'candles' || type === 'bars' ? { open: bar.open, high: bar.high, low: bar.low, close: bar.close, time: t }
-    : { time: t, value: bar.close };
-}
 
 function volumePoint(bar: Bar, upColor: string, downColor: string) {
   return bar.volume == null ? { time: time(bar.time) } : {
@@ -42,32 +39,6 @@ function signedVolumePoint(stamp: number, value: number, upColor = up, downColor
   return { time: time(stamp), value, color: value >= 0 ? upColor : downColor };
 }
 
-export const chartTypes: Record<ChartType, string> = {
-  candles: 'Mum', bars: 'OHLC', line: 'Çizgi', area: 'Alan', heikin: 'Heikin Ashi',
-};
-
-function heikinAshi(bars: Bar[]) {
-  let previousOpen = 0;
-  let previousClose = 0;
-  return bars.map((bar, index) => {
-    const close = (bar.open + bar.high + bar.low + bar.close) / 4;
-    const open = index ? (previousOpen + previousClose) / 2 : (bar.open + bar.close) / 2;
-    previousOpen = open;
-    previousClose = close;
-    return { time: time(bar.time), open, close, high: Math.max(bar.high, open, close), low: Math.min(bar.low, open, close) };
-  });
-}
-
-function buildPrice(chart: IChartApi, type: ChartType): ISeriesApi<SeriesType> {
-  const priceFormat = { type: 'custom' as const, formatter: livePrice, minMove: .00000001 };
-  if (type === 'line') return chart.addSeries(LineSeries, { color: '#85f0d4', lineWidth: 2, priceFormat });
-  if (type === 'area') return chart.addSeries(AreaSeries, { lineColor: '#85f0d4', topColor: '#54c5ab6b', bottomColor: '#54c5ab04', lineWidth: 2, priceFormat });
-  if (type === 'bars') return chart.addSeries(BarSeries, { upColor: up, downColor: down, priceFormat });
-  return chart.addSeries(CandlestickSeries, {
-    upColor: up, downColor: down, borderVisible: false, wickUpColor: up, wickDownColor: down, priceFormat,
-  });
-}
-
 type Props = {
   bars: Bar[];
   interval: Interval;
@@ -75,13 +46,20 @@ type Props = {
   vwapTimeZone?: string;
   futureSessions?: number[];
   type: ChartType;
+  appearance?: ChartAppearance;
   studies: StudyInstance[];
   drawings: Drawing[];
   setDrawings: (drawings: Drawing[]) => void;
+  drawingMode: DrawingMode;
+  onDrawingModeChange: (mode: DrawingMode) => void;
+  drawingMagnet: boolean;
   compareBars: Bar[];
   comparison?: string;
   replay: boolean;
   log: boolean;
+  onToggleLog?: () => void;
+  onOpenAppearance?: () => void;
+  onOpenIndicators?: () => void;
   section: RefObject<HTMLElement | null>;
   compact: boolean;
   loadOlder?: () => void;
@@ -99,16 +77,19 @@ type Props = {
 };
 
 type FutureCursor = { time: number; interval: Interval; x: number; paneLeft: number; bottom: number; width: number };
+type ContextMenuState = { x: number; y: number; price?: number };
 
 export function Chart({
-  bars, interval, stock, vwapTimeZone, futureSessions, type, studies, drawings, setDrawings,
-  compareBars, comparison, replay, log, section, compact, loadOlder, liveBars, liveRevision,
+  bars, interval, stock, vwapTimeZone, futureSessions, type, appearance = DEFAULT_CHART_APPEARANCE,
+  studies, drawings, setDrawings, drawingMode, onDrawingModeChange, drawingMagnet,
+  compareBars, comparison, replay, log, onToggleLog, onOpenAppearance, onOpenIndicators,
+  section, compact, loadOlder, liveBars, liveRevision,
   quoteAxis, latestPrice, archiveDelta, deltaCaption = 'Hacim deltası', alertAt, alertPrices,
   onToggleStudyVisible, onConfigureStudy, onRemoveStudy,
 }: Props) {
   const showSeconds = interval === '1s';
   const host = useRef<HTMLDivElement>(null);
-  const toolbar = useRef<HTMLDivElement>(null);
+  const stage = useRef<HTMLDivElement>(null);
   const api = useRef<IChartApi | null>(null);
   const main = useRef<ISeriesApi<SeriesType> | null>(null);
   const indicators = useRef<ChartIndicators | null>(null);
@@ -131,6 +112,7 @@ export function Chart({
   const stockSessions = useRef<StockSessionShading | null>(null);
   const [hover, setHover] = useState<number>();
   const [futureCursor, setFutureCursor] = useState<FutureCursor>();
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState>();
   const alarmBtnRef = useRef<HTMLButtonElement>(null);
   const alarmPriceRef = useRef<number | null>(null);
   const [scrolledBack, setScrolledBack] = useState(false);
@@ -140,12 +122,15 @@ export function Chart({
     if (alarmBtnRef.current) alarmBtnRef.current.style.display = 'none';
   }
   const [drawingContext, setDrawingContext] = useState<{
-    chart: IChartApi; series: ISeriesApi<SeriesType>; toolbar: HTMLDivElement; host: HTMLDivElement; indicators: ChartIndicators; deltaPane?: IPaneApi<Time>;
+    chart: IChartApi; series: ISeriesApi<SeriesType>; host: HTMLDivElement; indicators: ChartIndicators; deltaPane?: IPaneApi<Time>;
   }>();
   const loadOlderRef = useRef(loadOlder);
   loadOlderRef.current = loadOlder;
+  const checkLeftEdgeRef = useRef<(() => void) | undefined>(undefined);
   const studiesRef = useRef(studies);
   studiesRef.current = studies;
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
   const lastPriceTime = Math.max(bars.at(-1)?.time ?? 0, liveBars?.at(-1)?.time ?? 0);
   const projection = useRef({ lastPriceTime, interval, stock, futureSessions });
   projection.current = { lastPriceTime, interval, stock, futureSessions };
@@ -155,6 +140,7 @@ export function Chart({
   const structureKey = studies.map(s => `${s.id}:${s.type}`).join('|');
   const compareOn = Boolean(comparison);
   const hasArchiveDelta = archiveDelta !== undefined;
+  const baselineBase = bars[0]?.close ?? 0;
 
   const mergedBars = useMemo(() => {
     if (replay || !liveBars?.length) return bars;
@@ -176,20 +162,23 @@ export function Chart({
     if (!host.current) return;
     setHover(undefined);
     setFutureCursor(undefined);
+    setCtxMenu(undefined);
     hideAlarm();
     setScrolledBack(false);
     const activeStudies = studiesRef.current;
+    const initAppearance = appearanceRef.current;
     const chart = createChart(host.current, baseChartOptions({
       fontFamily: 'Segoe UI, sans-serif',
+      appearance: initAppearance,
       localization: {
         timeFormatter: (value: Time) => projectedTimeLabel(Number(value), timeFormatRef.current.interval, timeFormatRef.current.stock),
       },
-      timeScale: { secondsVisible: showSeconds, rightOffset: 6, barSpacing: 8, fixLeftEdge: true, tickMarkFormatter: localChartTick },
+      timeScale: { secondsVisible: showSeconds, rightOffset: 6, barSpacing: 8, minBarSpacing: 0.04, fixLeftEdge: true, tickMarkFormatter: localChartTick },
       rightPriceScale: { scaleMargins: { top: .10, bottom: .16 } },
       leftPriceScale: { visible: compareOn, borderColor: '#26394f' },
     }));
     api.current = chart;
-    main.current = buildPrice(chart, type);
+    main.current = buildMainSeries(chart, type, initAppearance, baselineBase);
     stockSessions.current = new StockSessionShading();
     main.current.attachPrimitive(stockSessions.current);
     quoteLine.current = null;
@@ -224,7 +213,7 @@ export function Chart({
       });
       deltaPane = delta.current.getPane();
     }
-    if (toolbar.current) setDrawingContext({ chart, series: main.current, toolbar: toolbar.current, host: host.current, indicators: studyRenderer, deltaPane });
+    setDrawingContext({ chart, series: main.current, host: host.current, indicators: studyRenderer, deltaPane });
 
     const panes = chart.panes();
     for (const pane of panes) pane.setStretchFactor(pane.paneIndex() === 0 ? Math.max(4, panes.length * .65) : 1);
@@ -271,12 +260,58 @@ export function Chart({
         const history = range && main.current?.barsInLogicalRange(range);
         if (history) {
           setScrolledBack(history.barsAfter > 1);
-          if (history.barsBefore <= 80) loadOlderRef.current?.();
+          if (history.barsBefore <= 120) loadOlderRef.current?.();
         }
       });
     }
+    checkLeftEdgeRef.current = checkLeftEdge;
     scale.subscribeVisibleLogicalRangeChange(checkLeftEdge);
+
+    // Enable smooth vertical price scale zooming via mouse wheel over the right price axis column
+    const el = host.current;
+    function onAxisWheel(event: WheelEvent) {
+      const primary = main.current;
+      if (!primary) return;
+      const rightW = chart.priceScale('right').width();
+      if (!rightW) return;
+      const rect = el.getBoundingClientRect();
+      if (event.clientX < rect.right - rightW) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const priceScale = primary.priceScale();
+      const visible = priceScale.getVisibleRange();
+      let from = visible?.from;
+      let to = visible?.to;
+      if (from === undefined || to === undefined || !Number.isFinite(from) || !Number.isFinite(to) || to <= from) {
+        const paneHeight = chart.paneSize(0).height;
+        const topPrice = primary.coordinateToPrice(0);
+        const botPrice = primary.coordinateToPrice(Math.max(1, paneHeight));
+        if (topPrice == null || botPrice == null || !Number.isFinite(topPrice) || !Number.isFinite(botPrice)) return;
+        from = Math.min(topPrice, botPrice);
+        to = Math.max(topPrice, botPrice);
+      }
+      if (to <= from) return;
+      const center = (from + to) / 2;
+      const factor = event.deltaY < 0 ? 0.86 : 1.16;
+      const half = Math.max(1e-8, ((to - from) / 2) * factor);
+      priceScale.applyOptions({ autoScale: false });
+      priceScale.setVisibleRange({ from: center - half, to: center + half });
+    }
+    function onAxisDblClick(event: MouseEvent) {
+      const rightW = chart.priceScale('right').width();
+      if (!rightW || !main.current) return;
+      const rect = el.getBoundingClientRect();
+      if (event.clientX >= rect.right - rightW) {
+        main.current.priceScale().applyOptions({ autoScale: true });
+      }
+    }
+    el.addEventListener('wheel', onAxisWheel, { capture: true, passive: false });
+    el.addEventListener('dblclick', onAxisDblClick, true);
+
     return () => {
+      el.removeEventListener('wheel', onAxisWheel, true);
+      el.removeEventListener('dblclick', onAxisDblClick, true);
+      checkLeftEdgeRef.current = undefined;
       if (frame !== undefined) window.cancelAnimationFrame(frame);
       scale.unsubscribeVisibleLogicalRangeChange(checkLeftEdge);
       chart.unsubscribeCrosshairMove(hoverAt);
@@ -287,6 +322,24 @@ export function Chart({
       indicators.current = null;
     };
   }, [type, structureKey, compareOn]);
+
+  useEffect(() => {
+    const chart = api.current;
+    const primary = main.current;
+    if (!chart || !primary) return;
+    chart.applyOptions(baseChartOptions({
+      fontFamily: 'Segoe UI, sans-serif',
+      appearance,
+      localization: {
+        timeFormatter: (value: Time) => projectedTimeLabel(Number(value), timeFormatRef.current.interval, timeFormatRef.current.stock),
+      },
+      timeScale: { secondsVisible: showSeconds, tickMarkFormatter: localChartTick },
+    }));
+    applySeriesAppearance(primary, type, appearance, baselineBase);
+    if (isTransformedChartType(type) && mergedBars.length) {
+      primary.setData(transformSeriesData(mergedBars, type, appearance));
+    }
+  }, [appearance, type, showSeconds, baselineBase]);
 
   useEffect(() => {
     main.current?.priceScale().applyOptions({ mode: log ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal });
@@ -326,7 +379,20 @@ export function Chart({
     return () => { if (api.current === chart) for (const level of levels) primary.removePriceLine(level); };
   }, [alertPrices, replay, type, structureKey, compareOn]);
 
-  // Update main candlestick/bar/line series
+  // Dismiss context menu on outside click or Escape
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(undefined);
+    function onKey(event: KeyboardEvent) { if (event.key === 'Escape') setCtxMenu(undefined); }
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
+
+  // Update main price series
   useEffect(() => {
     const chart = api.current;
     if (!chart || !main.current) return;
@@ -339,7 +405,7 @@ export function Chart({
     renderedLiveRevision.current = liveRevision;
     renderedBars.current = bars;
     const changed = bars.findIndex((bar, index) => bar !== priorBars[index]);
-    if (!reset && !replay && !wasReplay.current && type !== 'heikin' && priorBars.length && bars.length >= priorBars.length &&
+    if (!reset && !replay && !wasReplay.current && !isTransformedChartType(type) && priorBars.length && bars.length >= priorBars.length &&
       changed >= Math.max(0, bars.length - 24) &&
       (renderedLive.current.size === 0 || (bars.length === priorBars.length && bars.at(-1)!.time < Math.min(...renderedLive.current.keys()))) &&
       priorBars.slice(changed).every((bar, offset) => bar.time === bars[changed + offset].time)) {
@@ -348,14 +414,15 @@ export function Chart({
         const historical = index < priorBars.length - 1 || renderedLive.current.size > 0;
         const prior = priorBars[index];
         if (prior === bar) continue;
-        main.current.update(pricePoint(bar, type), historical);
+        main.current.update(singlePointForType(bar, type), historical);
       }
       return;
     }
     const prepended = previous !== undefined && first !== undefined && first < previous && !replay && !wasReplay.current;
     const range = prepended ? scale.getVisibleLogicalRange() : null;
     const index = range && previous !== undefined ? scale.timeToIndex(time(previous)) : null;
-    main.current.setData(type === 'heikin' ? heikinAshi(bars) : bars.map(bar => pricePoint(bar, type)));
+    if (type === 'baseline' && bars[0]) main.current.applyOptions({ baseValue: { type: 'price', price: bars[0].close } });
+    main.current.setData(transformSeriesData(bars, type, appearanceRef.current));
     if (bars.length && (previous === undefined || replay || wasReplay.current)) {
       const count = Math.max(40, Math.min(130, Math.floor(scale.width() / 7)));
       scale.setVisibleLogicalRange({ from: Math.max(0, bars.length - count), to: bars.length + 5 });
@@ -369,15 +436,18 @@ export function Chart({
     firstTime.current = first;
     wasReplay.current = replay;
     renderedLive.current.clear();
+    if (!replay && bars.length) checkLeftEdgeRef.current?.();
   }, [bars, type, structureKey, compareOn, replay, liveRevision]);
 
   // Apply live ticks to main price series
   useEffect(() => {
     if (!main.current || !liveBars?.length || replay) return;
+    if (isTransformedChartType(type)) {
+      main.current.setData(transformSeriesData(mergedBars, type, appearanceRef.current));
+      return;
+    }
     const applied = renderedLive.current;
     const latest = bars.at(-1);
-    const combined = latest && liveBars[0].time === latest.time ? bars.slice(-81, -1) : bars.slice(-80);
-    const transformed = type === 'heikin' ? heikinAshi([...combined, ...liveBars]).slice(-liveBars.length) : null;
     const floor = latest?.time ?? 0;
     for (const [value] of applied) if (value < Math.max(floor, liveBars[0].time)) applied.delete(value);
     let newest = Math.max(floor, ...applied.keys());
@@ -386,12 +456,11 @@ export function Chart({
       const already = applied.get(bar.time);
       if (already === bar || (bar.time < newest && !already)) continue;
       const updateHistory = bar.time < newest;
-      const point = transformed?.[index] ?? pricePoint(bar, type);
-      main.current.update(point, updateHistory);
+      main.current.update(singlePointForType(bar, type), updateHistory);
       applied.set(bar.time, bar);
       newest = Math.max(newest, bar.time);
     }
-  }, [bars, liveBars, type, structureKey, compareOn, replay, liveRevision]);
+  }, [bars, liveBars, mergedBars, type, structureKey, compareOn, replay, liveRevision]);
 
   // Sync computed indicator series, styles, volume, and delta
   useEffect(() => {
@@ -518,7 +587,7 @@ export function Chart({
   }
 
   function priceAt(clientY: number) {
-    if (!alertAt || replay || compact || !host.current || !api.current) return;
+    if (replay || !host.current || !api.current) return;
     const y = clientY - host.current.getBoundingClientRect().top;
     if (y < 14 || y > api.current.paneSize(0).height - 13) return;
     const value = main.current?.coordinateToPrice(y);
@@ -539,14 +608,8 @@ export function Chart({
     : undefined;
 
   return <div className={`chart-body ${compact ? 'compact-chart' : ''}`}>
-    <div className="drawing-tools" aria-label="Grafik araçları">
-      <div ref={toolbar} />
-      <div className="tools-spacer" />
-      <button className="tool" onClick={saveImage} disabled={!bars.length} aria-label="Grafiği PNG indir" title="Grafiği PNG indir"><ImageDown size={17} /></button>
-      <button className="tool" onClick={fullscreen} aria-label="Tam ekran" title="Tam ekran"><Maximize size={17} /></button>
-    </div>
-    <div className="chart-stage" onPointerMove={event => {
-      if ((event.target as Element).tagName === 'CANVAS' && event.buttons === 0 && event.pointerType === 'mouse') {
+    <div className="chart-stage" ref={stage} onPointerMove={event => {
+      if ((event.target as Element).tagName === 'CANVAS' && event.buttons === 0 && event.pointerType === 'mouse' && !compact && alertAt) {
         const pt = priceAt(event.clientY);
         const btn = alarmBtnRef.current;
         if (!pt || !btn) {
@@ -559,10 +622,13 @@ export function Chart({
         btn.title = `${price(pt.price)} seviyesine alarm kur`;
       }
     }} onPointerLeave={() => { hideAlarm(); setFutureCursor(undefined); }} onContextMenu={event => {
-      const point = priceAt(event.clientY);
-      if (!point || !alertAt) return;
       event.preventDefault();
-      alertAt(point.price);
+      const stageRect = stage.current?.getBoundingClientRect();
+      if (!stageRect) return;
+      const point = priceAt(event.clientY);
+      const x = Math.min(Math.max(8, event.clientX - stageRect.left), Math.max(8, stageRect.width - 230));
+      const y = Math.min(Math.max(8, event.clientY - stageRect.top), Math.max(8, stageRect.height - 220));
+      setCtxMenu({ x, y, price: point?.price });
     }}>
       {activeBar && <div className="chart-legend">
         {hover !== undefined && <time dateTime={new Date(activeBar.time * 1000).toISOString()}>{projectedTimeLabel(activeBar.time, interval, stock)}</time>}
@@ -578,6 +644,13 @@ export function Chart({
         {comparison && <span style={{ color: '#e9a9ca' }}>{comparison} %</span>}
       </div>}
       <div className="chart-host" aria-label="Etkileşimli fiyat grafiği" ref={host} />
+      <div className="chart-corner-tools">
+        <button className="tool" type="button" onClick={() => api.current?.timeScale().fitContent()} disabled={!bars.length} aria-label="Tüm geçmişi sığdır" title="Tüm geçmişi sığdır"><Scan size={15} /></button>
+        {!compact && <>
+          <button className="tool" type="button" onClick={saveImage} disabled={!bars.length} aria-label="Grafiği PNG indir" title="Grafiği PNG indir"><ImageDown size={15} /></button>
+          <button className="tool" type="button" onClick={fullscreen} aria-label="Tam ekran" title="Tam ekran"><Maximize size={15} /></button>
+        </>}
+      </div>
       {drawingContext && <IndicatorLegends chart={drawingContext.chart} indicators={drawingContext.indicators}
         studies={studies} host={drawingContext.host} computedMap={computed} barIndex={mergedIndex}
         deltaPane={deltaLegend} onToggleVisible={onToggleStudyVisible} onConfigure={onConfigureStudy} onRemove={onRemoveStudy} />}
@@ -588,12 +661,54 @@ export function Chart({
       </time>}
       {alertAt && !replay && !compact && <button ref={alarmBtnRef} className="axis-alarm" type="button"
         style={{ top: 0, display: 'none' }} aria-label="Bu fiyata alarm kur"
-        onClick={() => { if (alarmPriceRef.current != null) alertAt(alarmPriceRef.current); }}><Plus size={15} /></button>}
+        onClick={() => { if (alarmPriceRef.current != null) alertAt(alarmPriceRef.current); }}><BellPlus size={14} /></button>}
       {scrolledBack && !replay && <button className="chart-latest quiet-button" type="button"
         onClick={() => api.current?.timeScale().scrollToRealTime()}><ChevronsRight size={16} /> Son bara dön</button>}
-      {!compact && drawingContext && <Suspense fallback={null}><Drawings chart={drawingContext.chart} series={drawingContext.series}
-        toolbar={drawingContext.toolbar} host={drawingContext.host} drawings={drawings} onChange={setDrawings}
+      {drawingContext && <Suspense fallback={null}><Drawings chart={drawingContext.chart} series={drawingContext.series}
+        host={drawingContext.host} drawings={drawings} onChange={setDrawings}
+        mode={drawingMode} onModeChange={onDrawingModeChange} magnet={drawingMagnet}
         bars={mergedBars} interval={interval} stock={stock} futureSessions={futureSessions} readOnly={replay} /></Suspense>}
+      {ctxMenu && (
+        <div className="chart-context-menu" role="menu" aria-label="Grafik menüsü"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onPointerDown={event => event.stopPropagation()}
+          onContextMenu={event => event.preventDefault()}>
+          {alertAt && ctxMenu.price != null && !replay && (
+            <button type="button" role="menuitem" onClick={() => { alertAt(ctxMenu.price!); setCtxMenu(undefined); }}>
+              <BellPlus size={14} /><span>Bu fiyata alarm kur ({livePrice(ctxMenu.price)})</span>
+            </button>
+          )}
+          {onOpenAppearance && (
+            <button type="button" role="menuitem" onClick={() => { onOpenAppearance(); setCtxMenu(undefined); }}>
+              <Palette size={14} /><span>Grafik ve mum renkleri…</span>
+            </button>
+          )}
+          {onOpenIndicators && (
+            <button type="button" role="menuitem" onClick={() => { onOpenIndicators(); setCtxMenu(undefined); }}>
+              <SlidersHorizontal size={14} /><span>Göstergeler…</span>
+            </button>
+          )}
+          {onToggleLog && (
+            <button type="button" role="menuitem" onClick={() => { onToggleLog(); setCtxMenu(undefined); }}>
+              <RotateCcw size={14} /><span>{log ? '✓ Logaritmik ölçek' : 'Logaritmik ölçek'}</span>
+            </button>
+          )}
+          <button type="button" role="menuitem" onClick={() => { main.current?.priceScale().applyOptions({ autoScale: true }); setCtxMenu(undefined); }}>
+            <RotateCcw size={14} /><span>Fiyat eksenini sıfırla</span>
+          </button>
+          <button type="button" role="menuitem" disabled={!bars.length} onClick={() => { api.current?.timeScale().fitContent(); setCtxMenu(undefined); }}>
+            <Scan size={14} /><span>Tüm geçmişi sığdır</span>
+          </button>
+          {drawings.length > 0 && !replay && (
+            <button type="button" role="menuitem" className="negative" onClick={() => { setDrawings([]); setCtxMenu(undefined); }}>
+              <Trash2 size={14} /><span>Çizimleri temizle ({drawings.length})</span>
+            </button>
+          )}
+          <button type="button" role="menuitem" disabled={!bars.length} onClick={() => { saveImage(); setCtxMenu(undefined); }}>
+            <ImageDown size={14} /><span>Grafiği PNG indir</span>
+          </button>
+        </div>
+      )}
     </div>
   </div>;
 }

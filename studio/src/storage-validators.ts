@@ -1,11 +1,20 @@
 import { defaultFlowOptions, type FlowOptions } from './flow-options';
 import { normalizeStudies } from './indicators/catalog';
-import type { ChartType, Drawing, Interval, Mode } from './data';
+import { inferSymbolMode, type ChartType, type Drawing, type Interval, type Mode } from './data';
+import {
+  DEFAULT_CHART_APPEARANCE, DEFAULT_UI_PREFERENCES,
+  type ChartAppearance, type UiPreferences,
+} from './chart-theme';
 
 const VALID_MODES = new Set<Mode>(['live', 'stock', 'lake']);
 const VALID_PREFS = new Set<string>(['live', 'stock', 'lake', 'auto']);
 const VALID_LAYOUTS = new Set<number>([1, 2, 4, 8, 16]);
-const VALID_CHART_TYPES = new Set<ChartType>(['candles', 'bars', 'line', 'area', 'heikin']);
+const VALID_CHART_TYPES = new Set<ChartType>([
+  'candles', 'hollow', 'volumeCandles', 'bars', 'hlcBars', 'highLow',
+  'line', 'lineMarkers', 'stepLine', 'area', 'hlcArea', 'baseline',
+  'columns', 'heikin', 'renko', 'kagi', 'lineBreak', 'rangeBars',
+]);
+const HEX_COLOR = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
 const VALID_INTERVALS = new Set<Interval>(['1s', '1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']);
 const VALID_TOOLS = new Set<string>([
   'price', 'trend', 'fib', 'ray', 'extended', 'priceRay', 'vertical', 'rect', 'label', 'measure', 'risk', 'channel',
@@ -27,17 +36,24 @@ function isPoint(value: unknown): value is { time: number; price: number } {
     && typeof value.price === 'number' && Number.isFinite(value.price);
 }
 
-function sanitizeSlots(raw: unknown, fallback: unknown): unknown {
+function sanitizeSlots(raw: unknown, fallback: unknown, defaultMode?: Mode): unknown {
   const fb = Array.isArray(fallback) ? fallback : [];
   if (!Array.isArray(raw)) return fallback;
   const out = raw
     .filter(isRecord)
     .filter(item => isValidSymbol(item.symbol) && typeof item.interval === 'string' && VALID_INTERVALS.has(item.interval as Interval))
     .slice(0, 16)
-    .map(item => ({
-      symbol: item.symbol as string,
-      interval: item.interval as Interval,
-    }));
+    .map(item => {
+      const symbol = item.symbol as string;
+      const mode = typeof item.mode === 'string' && VALID_MODES.has(item.mode as Mode)
+        ? (item.mode as Mode)
+        : (defaultMode ?? inferSymbolMode(symbol));
+      return {
+        symbol,
+        interval: item.interval as Interval,
+        mode,
+      };
+    });
   return out.length > 0 ? out : fb;
 }
 
@@ -60,19 +76,40 @@ function sanitizePresets(raw: unknown, fallback: unknown): unknown {
   const out: unknown[] = [];
   for (const entry of raw) {
     if (!isRecord(entry) || typeof entry.name !== 'string' || !entry.name.trim()) continue;
-    if (typeof entry.mode !== 'string' || !VALID_MODES.has(entry.mode as Mode)) continue;
+    const legacyMode = typeof entry.mode === 'string' && VALID_MODES.has(entry.mode as Mode)
+      ? (entry.mode as Mode)
+      : undefined;
     if (typeof entry.layout !== 'number' || !VALID_LAYOUTS.has(entry.layout)) continue;
-    const slots = sanitizeSlots(entry.slots, []);
+    const slots = sanitizeSlots(entry.slots, [], legacyMode) as Array<{ symbol: string; interval: Interval; mode: Mode }>;
     if (!Array.isArray(slots) || !slots.length) continue;
     out.push({
       name: entry.name.trim().slice(0, 60),
-      mode: entry.mode,
+      mode: legacyMode ?? slots[0].mode,
       layout: entry.layout,
       slots,
     });
     if (out.length >= 40) break;
   }
   return out;
+}
+
+function sanitizeChartAppearance(raw: unknown): ChartAppearance {
+  if (!isRecord(raw)) return DEFAULT_CHART_APPEARANCE;
+  const result = { ...DEFAULT_CHART_APPEARANCE };
+  for (const key of Object.keys(DEFAULT_CHART_APPEARANCE) as Array<keyof ChartAppearance>) {
+    const val = raw[key];
+    if (typeof val === 'string' && HEX_COLOR.test(val)) result[key] = val.slice(0, 7);
+  }
+  return result;
+}
+
+function sanitizeUiPreferences(raw: unknown): UiPreferences {
+  if (!isRecord(raw)) return DEFAULT_UI_PREFERENCES;
+  return {
+    panePriceBorder: typeof raw.panePriceBorder === 'boolean' ? raw.panePriceBorder : DEFAULT_UI_PREFERENCES.panePriceBorder,
+    showSessionBar: typeof raw.showSessionBar === 'boolean' ? raw.showSessionBar : DEFAULT_UI_PREFERENCES.showSessionBar,
+    detailedStatus: typeof raw.detailedStatus === 'boolean' ? raw.detailedStatus : DEFAULT_UI_PREFERENCES.detailedStatus,
+  };
 }
 
 function sanitizeDrawings(raw: unknown, fallback: unknown): unknown {
@@ -168,10 +205,13 @@ export function validateStored<T>(key: string, parsed: unknown, fallback: T): T 
       return (typeof parsed === 'string' && VALID_PREFS.has(parsed) ? parsed : fallback) as T;
     case 'layout':
       return (typeof parsed === 'number' && VALID_LAYOUTS.has(parsed) ? parsed : fallback) as T;
+    case 'slots':
+      return sanitizeSlots(parsed, fallback) as T;
     case 'live-slots':
     case 'stock-slots':
     case 'lake-slots':
-      return sanitizeSlots(parsed, fallback) as T;
+      return sanitizeSlots(parsed, fallback, key === 'live-slots' ? 'live' : key === 'stock-slots' ? 'stock' : 'lake') as T;
+    case 'watch':
     case 'watch-live':
     case 'watch-stock':
     case 'watch-lake':
@@ -192,12 +232,18 @@ export function validateStored<T>(key: string, parsed: unknown, fallback: T): T 
       return normalizeStudies(parsed) as T;
     case 'favorite-studies':
       return sanitizeStringArray(parsed, fallback) as T;
+    case 'chart-appearance':
+      return sanitizeChartAppearance(parsed) as T;
+    case 'ui-prefs':
+      return sanitizeUiPreferences(parsed) as T;
     default:
       return fallback;
   }
 }
 
-export const SHARED_STORAGE_KEYS = new Set<string>(['extended-hours-v2', 'chart-type', 'studies']);
+export const SHARED_STORAGE_KEYS = new Set<string>([
+  'extended-hours-v2', 'chart-type', 'studies', 'chart-appearance', 'ui-prefs',
+]);
 
 export function resetStudioStorage(): void {
   try {

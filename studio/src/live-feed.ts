@@ -368,6 +368,14 @@ export function stockBucketTime(
     }
     return utcDay;
   }
+  if (interval === '1w') {
+    const phase = 4 * 86400;
+    const utcWeek = Math.floor((tickSec - phase) / 604800) * 604800 + phase;
+    if (baseLast && (baseLast.closed === false || utcWeek <= baseLast.time)) {
+      return baseLast.time;
+    }
+    return utcWeek;
+  }
   const step = seconds[interval];
   if (session === 'regular' && sessionStart !== undefined && tickSec >= sessionStart) {
     return sessionStart + Math.floor((tickSec - sessionStart) / step) * step;

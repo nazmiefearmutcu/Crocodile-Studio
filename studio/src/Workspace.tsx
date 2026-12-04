@@ -1,6 +1,8 @@
 import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowDownUp, BellPlus, CandlestickChart, ChevronLeft, Clock, Download, Ellipsis, History, Pause, Play, RotateCcw, SkipForward, Star, Waves } from 'lucide-react';
-import { Chart, chartTypes } from './Chart';
+import { Chart } from './Chart';
+import { chartTypeGroups, chartTypes } from './chart-series';
+import type { ChartAppearance, UiPreferences } from './chart-theme';
 import { formatLiveClock, projectedTimeLabel } from './chart-time';
 import { DEFAULT_STUDIES, INDICATOR_MAP, normalizeStudies } from './indicators/catalog';
 import { createStudyInstance, type IndicatorSpec, type StudyInstance } from './indicators/types';
@@ -8,13 +10,18 @@ import { LiveCandles, StockLiveCandles, liveBarTime, millisecondTime, useMarketF
 import { LiveStudyProjection } from './live-studies';
 import { TraceBuffer } from './trace-buffer';
 import { useStockQuote } from './stock-quote';
-import { sessionLabels } from './stock-sessions';
+import type { DrawingMode } from './SharedDrawingBar';
+import {
+  formatSessionClock, formatSessionCountdown, formatSessionDayTag, formatSessionExchangeRange,
+  resolveSessionWindows, sessionLabels, sessionPhaseLabels,
+} from './stock-sessions';
 import { binanceSpot, feedLabel, sameFeed } from './feed-identity';
+import { TickerIcon } from './TickerIcon';
 import type { AlertIntent } from './QuickAlert';
 import {
   amount, barsUrl, cancelChartWarmup, exportBars, intervals, intervalLabel, livePrice, percent, price, scheduleChartWarmup, shortSymbol,
-  seconds, stockIntervals, timestamp, tone, useChartData, useRequest, useStored, warmChart, type Bar, type BarPage, type ChartType, type Depth, type Drawing,
-  type Interval, type MarketRow, type Mode,
+  seconds, stockIntervals, timestamp, tone, useChartData, useRequest, useStored, wantsFullHistory, warmChart,
+  type Bar, type BarPage, type ChartType, type Depth, type Drawing, type Interval, type MarketRow, type Mode, type SessionSchedule,
 } from './data';
 
 const IndicatorPicker = lazy(() => import('./IndicatorPicker').then(module => ({ default: module.IndicatorPicker })));
@@ -22,7 +29,7 @@ const IndicatorSettings = lazy(() => import('./IndicatorSettings').then(module =
 const OrderFlow = lazy(() => import('./OrderFlow').then(module => ({ default: module.OrderFlow })));
 const RealtimeTrace = lazy(() => import('./RealtimeTrace').then(module => ({ default: module.RealtimeTrace })));
 
-export type Slot = { symbol: string; interval: Interval };
+export type Slot = { symbol: string; interval: Interval; mode: Mode };
 type Replay = { bars: Bar[]; index: number };
 type StockDelta = {
   symbol: string;
@@ -49,6 +56,105 @@ export function LiveClock({ label }: { label?: string }) {
   }, []);
   return <span className="pane-clock" title="Yerel sistem saati"><Clock size={12} /> {label ? `${label} ` : ''}{text}</span>;
 }
+
+export type SessionStripProps = {
+  schedule?: SessionSchedule;
+  extended: boolean;
+  includeOvernight: boolean;
+  fallbackBounds?: { start: number; end: number };
+  nowSec?: number;
+};
+
+export const SessionStrip = memo(function SessionStrip({
+  schedule, extended, includeOvernight, fallbackBounds, nowSec,
+}: SessionStripProps) {
+  const [tickSec, setTickSec] = useState(() => nowSec ?? Math.floor(Date.now() / 1000));
+  useEffect(() => {
+    if (nowSec !== undefined) return;
+    const sync = () => {
+      if (!document.hidden) setTickSec(Math.floor(Date.now() / 1000));
+    };
+    sync();
+    const id = window.setInterval(sync, 1000);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [nowSec]);
+
+  const effectiveNow = nowSec ?? tickSec;
+  const resolved = resolveSessionWindows(schedule, effectiveNow, { extended, includeOvernight, fallbackBounds });
+  if (!resolved) return null;
+
+  const { current, next, nextRegular } = resolved;
+  let currentPill;
+  if (current) {
+    const curOpen = formatSessionClock(current.start);
+    const curClose = formatSessionClock(current.end);
+    const curRemain = formatSessionCountdown(current.end - effectiveNow);
+    const curExch = formatSessionExchangeRange(current, schedule?.timeZone);
+    const closeVerb = current.session === 'break' ? 'Bitiş' : 'Kapanış';
+    const curTitle = [
+      `${sessionPhaseLabels[current.session]}: ${curOpen} – ${curClose}`,
+      `${closeVerb}a ${curRemain}`,
+      curExch ? `Borsa saati: ${curExch}` : undefined,
+    ].filter(Boolean).join(' · ');
+    currentPill = <span className={`session-pill session-pill-current chart-session-${current.session}`} title={curTitle}>
+      <i className="session-dot" aria-hidden="true" />
+      <span className="session-name">{sessionPhaseLabels[current.session]}</span>
+      <span className="session-sep" aria-hidden="true">·</span>
+      <span>{closeVerb} <b>{curClose}</b></span>
+      <em className="session-countdown">{curRemain}</em>
+    </span>;
+  } else {
+    const nextOpenRemain = next ? formatSessionCountdown(next.start - effectiveNow) : undefined;
+    const closedTitle = nextOpenRemain ? `Piyasa kapalı · Sonraki seans açılışına ${nextOpenRemain}` : 'Piyasa kapalı';
+    currentPill = <span className="session-pill session-pill-current session-pill-closed" title={closedTitle}>
+      <i className="session-dot" aria-hidden="true" />
+      <span className="session-name">Piyasa kapalı</span>
+      {nextOpenRemain && <>
+        <span className="session-sep" aria-hidden="true">·</span>
+        <em className="session-countdown">Açılışa {nextOpenRemain}</em>
+      </>}
+    </span>;
+  }
+
+  let nextPill;
+  if (next) {
+    const dayTag = formatSessionDayTag(next.start, effectiveNow);
+    const openClock = formatSessionClock(next.start);
+    const closeClock = formatSessionClock(next.end);
+    const openRemain = formatSessionCountdown(next.start - effectiveNow);
+    const nextExch = formatSessionExchangeRange(next, schedule?.timeZone);
+    const regNote = next.session !== 'regular' && nextRegular
+      ? (() => {
+        const regDay = formatSessionDayTag(nextRegular.start, effectiveNow);
+        return `Sonraki normal seans: ${regDay ? `${regDay} ` : ''}${formatSessionClock(nextRegular.start)} – ${formatSessionClock(nextRegular.end)}`;
+      })()
+      : undefined;
+    const nextTitle = [
+      `Sonraki ${sessionPhaseLabels[next.session]}: ${dayTag ? `${dayTag} ` : ''}${openClock} – ${closeClock}`,
+      `Açılışa ${openRemain}`,
+      nextExch ? `Borsa saati: ${nextExch}` : undefined,
+      regNote,
+    ].filter(Boolean).join(' · ');
+    nextPill = <span className={`session-pill session-pill-next chart-session-${next.session}`} title={nextTitle}>
+      <span className="session-kicker">Sonraki</span>
+      <span className="session-name">{sessionPhaseLabels[next.session]}</span>
+      {dayTag && <><span className="session-sep" aria-hidden="true">·</span><b>{dayTag}</b></>}
+      <span className="session-sep" aria-hidden="true">·</span>
+      <span>Açılış <b>{openClock}</b></span>
+      <span className="session-sep" aria-hidden="true">·</span>
+      <span>Kapanış <b>{closeClock}</b></span>
+    </span>;
+  }
+
+  return <div className="session-strip" aria-label="Seans bilgisi">
+    {currentPill}
+    {nextPill}
+  </div>;
+});
 
 function metric(value: number | undefined, label: string, formatter = price) {
   return <div><span>{label}</span><strong>{formatter(value)}</strong></div>;
@@ -96,15 +202,22 @@ type PaneProps = {
   equityLive?: 'iex' | 'sip' | null;
   stockStream?: 'yahoo' | null;
   slot: Slot;
-  mode: Mode;
   active: boolean;
   layout: number;
   market?: MarketRow;
   watch: string[];
+  appearance: ChartAppearance;
+  uiPrefs: UiPreferences;
+  drawingMode: DrawingMode;
+  onDrawingModeChange: (mode: DrawingMode) => void;
+  drawingMagnet: boolean;
+  bulkTraceValue?: boolean;
+  bulkTraceRevision?: number;
   setInterval: (interval: Interval) => void;
   activate: () => void;
   pin: () => void;
   openBistArchive: () => void;
+  onOpenAppearance: () => void;
   alert: (intent: AlertIntent) => void;
   alertPrices?: number[];
   drawingMap: Record<string, Drawing[]>;
@@ -112,7 +225,7 @@ type PaneProps = {
 };
 
 export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
-  const { slot: { symbol, interval }, mode, active, layout, market, watch } = props;
+  const { slot: { symbol, interval, mode }, active, layout, market, watch, appearance, uiPrefs } = props;
   const stockQuote = useStockQuote(mode === 'stock' ? symbol : null, active ? (layout <= 2 ? 3000 : 6000) : 60000);
   const sessionStart = stockQuote?.sessionStart;
   const sessionEnd = stockQuote?.sessionEnd;
@@ -122,7 +235,7 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
   const [extendedHours, setExtendedHours] = useStored('extended-hours-v2', true);
   const useExtended = mode === 'stock' && extendedHours;
   const stockPeriod = regularQuote && active
-    ? sessionStart + (interval === '1d' ? 0 : Math.floor((quoteTime - sessionStart) / seconds[interval]) * seconds[interval]) : undefined;
+    ? sessionStart + (interval === '1d' || interval === '1w' ? 0 : Math.floor((quoteTime - sessionStart) / seconds[interval]) * seconds[interval]) : undefined;
   const chart = useChartData(mode, symbol, interval, active, stockPeriod, useExtended);
   const section = useRef<HTMLElement>(null);
   const [type, setType] = useStored<ChartType>('chart-type', 'candles');
@@ -139,6 +252,8 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
   const [replay, setReplay] = useState<Replay>();
   const [speed, setSpeed] = useState(1);
   const [playing, setPlaying] = useState(false);
+  const [tickDir, setTickDir] = useState<'up' | 'down' | null>(null);
+  const prevTickPrice = useRef<{ symbol: string; price?: number }>({ symbol });
   const candles = useRef<LiveCandles>(null);
   const stockCandles = useRef<StockLiveCandles>(null);
   const projection = useRef<LiveStudyProjection>(null);
@@ -148,6 +263,9 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
   trace.current ??= new TraceBuffer();
   const equity = mode === 'stock' && !!props.equityLive && /^[A-Z][A-Z0-9]{0,5}(?:\.[A-Z])?(?:@(XNAS|XNYS|ARCX|XASE|BATS|IEXG))?$/.test(symbol);
   const traceAvailable = mode === 'live' || equity;
+  useEffect(() => {
+    if (props.bulkTraceRevision) setTraceOpen(Boolean(props.bulkTraceValue));
+  }, [props.bulkTraceRevision, props.bulkTraceValue]);
   const showTrace = traceOpen && traceAvailable && !replay;
   const chartFeed = chart.data?.feed;
   const sessionCoverage = chart.data?.sessionCoverage;
@@ -169,7 +287,7 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
     projection.current ??= new LiveStudyProjection();
     return projection.current.project(chart.bars, tail);
   }, [chart.bars, live.candleRevision, replay, mode]);
-  const compare = useRequest<BarPage>(comparison && comparison !== symbol && layout === 1 ? barsUrl(mode, comparison, interval) : null, mode === 'live' ? 18000 : 0);
+  const compare = useRequest<BarPage>(comparison && comparison !== symbol && layout === 1 ? barsUrl(mode, comparison, interval, undefined, 650, false, false, wantsFullHistory(mode, interval)) : null, mode === 'live' ? 18000 : 0);
   const canDepth = ((mode === 'live' && symbol.startsWith('binance:')) || mode === 'stock') && layout === 1 && !replay;
   const depth = useRequest<Depth>(
     depthOpen && canDepth ? `/api/depth?mode=${mode}&symbol=${encodeURIComponent(symbol)}` : null,
@@ -210,6 +328,8 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
     trace.current?.clear();
     setReplay(undefined);
     setPlaying(false);
+    setTickDir(null);
+    prevTickPrice.current = { symbol };
   }, [mode, symbol, interval, useExtended]);
   const latestClosedTime = chart.bars.at(-1)?.time;
   useEffect(() => {
@@ -300,6 +420,26 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
     current.close === spotTrade.price;
   const barUpdatedAt = !replay && mode === 'live' && live.barUpdatedAt;
   const displayedChange = replay || mode === 'lake' ? change : mode === 'live' ? market?.change : showTrace ? undefined : liveRegularTick?.changePercent ?? stockQuote?.change;
+
+  useEffect(() => {
+    if (latestPrice == null || !Number.isFinite(latestPrice)) return;
+    if (prevTickPrice.current.symbol !== symbol) {
+      prevTickPrice.current = { symbol, price: latestPrice };
+      return;
+    }
+    const prev = prevTickPrice.current.price;
+    if (prev !== undefined && latestPrice !== prev) {
+      setTickDir(latestPrice > prev ? 'up' : 'down');
+    }
+    prevTickPrice.current.price = latestPrice;
+  }, [symbol, latestPrice]);
+
+  const changeDir = displayedChange != null && displayedChange !== 0 ? (displayedChange > 0 ? 'up' : 'down') : null;
+  const priceDirection = tickDir ?? changeDir;
+  const borderClass = layout > 1 && uiPrefs.panePriceBorder && priceDirection
+    ? (priceDirection === 'up' ? ' pane-price-up' : ' pane-price-down')
+    : '';
+
   const liveExtendedTick = liveStockTick && liveStockTick.session !== 'regular' ? liveStockTick : undefined;
   const extendedQuote = !replay && !showTrace ? (liveExtendedTick ? {
     session: liveExtendedTick.session,
@@ -313,6 +453,14 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
     time: latestExtendedBar.sampledAt ?? latestExtendedBar.time,
   } : undefined) : undefined;
   const overnightDelay = sessionCoverage?.overnightDelaySeconds;
+  const matchingQuote = stockQuote?.symbol === symbol ? stockQuote : undefined;
+  const sessionSchedule = matchingQuote?.sessionSchedule ?? (chart.data?.symbol === symbol ? chart.data.sessionSchedule : undefined);
+  const fallbackSessionBounds = useMemo(
+    () => matchingQuote?.sessionStart !== undefined && matchingQuote?.sessionEnd !== undefined
+      ? { start: matchingQuote.sessionStart, end: matchingQuote.sessionEnd } : undefined,
+    [matchingQuote?.sessionStart, matchingQuote?.sessionEnd],
+  );
+  const includeOvernight = sessionCoverage?.overnight === 'available';
   const visibleDrawings = !replay ? drawings : drawings.filter(({ a, b, c, d, e }) =>
     Math.max(a.time, b?.time ?? 0, c?.time ?? 0, d?.time ?? 0, e?.time ?? 0) <= (current?.time ?? 0));
   const ready = !!chart.data?.bars.length;
@@ -393,10 +541,13 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
       currency: chart.data?.currency ?? stockQuote?.currency });
   }
 
-  return <section className={`workspace-pane ${layout > 1 ? 'small-pane' : ''} ${active && layout > 1 ? 'focused-pane' : ''}${props.dropTarget ? ' pane-drop-target' : ''}`}
-    ref={section} data-chart-index={props.index} data-feed={chartFeed?.id} onPointerDown={props.activate} onFocusCapture={props.activate} aria-label={`${shortSymbol(symbol)} grafiği`}>
+  return <section className={`workspace-pane ${layout > 1 ? 'small-pane' : ''} ${active && layout > 1 ? 'focused-pane' : ''}${borderClass}${props.dropTarget ? ' pane-drop-target' : ''}`}
+    ref={section} data-chart-index={props.index} data-mode={mode} data-feed={chartFeed?.id} onPointerDown={props.activate} onFocusCapture={props.activate} aria-label={`${shortSymbol(symbol)} grafiği`}>
     <div className="instrument-head">
-      <div className="instrument-name">{layout === 1 ? <h1 title={symbolLabel}>{symbolLabel}</h1> : <h2 title={symbolLabel}>{symbolLabel}</h2>}</div>
+      <div className="instrument-name">
+        <TickerIcon symbol={symbol} size={layout === 1 ? 22 : 17} />
+        {layout === 1 ? <h1 title={symbolLabel}>{symbolLabel}</h1> : <h2 title={symbolLabel}>{symbolLabel}</h2>}
+      </div>
       {layout === 1 && <div className="intervals pane-intervals" aria-label="Zaman aralığı">
         {intervalsForMode.map(value => <button key={value} type="button" className={interval === value ? 'selected' : ''} aria-pressed={interval === value}
           onPointerEnter={() => { if (value !== interval && ready) scheduleChartWarmup(mode, symbol, value, mode === 'stock' && extendedHours); }} onPointerLeave={cancelChartWarmup}
@@ -426,7 +577,11 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
         onClick={() => setTraceOpen(open => !open)}><Activity size={14} /><span>Akış</span></button>}
       {layout === 1 && <>
         <label className="toolbar-select chart-type-select" title="Grafik türü"><CandlestickChart size={15} /><select aria-label="Grafik türü" value={type} onChange={event => setType(event.target.value as ChartType)}>
-          {Object.entries(chartTypes).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+          {chartTypeGroups.map(group => (
+            <optgroup label={group.label} key={group.label}>
+              {group.items.map(value => <option value={value} key={value}>{chartTypes[value]}</option>)}
+            </optgroup>
+          ))}
         </select></label>
         <button type="button" className="quiet-button study-trigger" title="Göstergeler (/)" aria-label="Göstergeler"
           onClick={() => setPickerOpen(true)}>
@@ -458,6 +613,8 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
       </>}
       <button className="tool chart-alert" title="Fiyat alarmı kur" aria-label="Fiyat alarmı kur" onClick={() => createAlert()}><BellPlus size={17} /></button>
     </div>
+    {mode === 'stock' && !replay && !showTrace && layout <= 2 && uiPrefs.showSessionBar && <SessionStrip
+      schedule={sessionSchedule} extended={extendedHours} includeOvernight={includeOvernight} fallbackBounds={fallbackSessionBounds} />}
     {chart.error && <div className="inline-error" role="alert">{chart.error} <button className="text-button" onClick={chart.retry}>Tekrar dene</button></div>}
     {chart.loading && !current && !showTrace && <div className="empty chart-empty"><span className="spinner" /> Mumlar yükleniyor…</div>}
     {!chart.loading && !current && !chart.error && !showTrace && <div className="empty chart-empty">
@@ -467,11 +624,13 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
       <RealtimeTrace buffer={trace.current} state={live.state} phase={mode === 'live' ? 'Binance Spot' : `Alpaca ${props.equityLive?.toUpperCase()}`} />
     </Suspense>
       : current && <Chart bars={bands} liveBars={liveBars} interval={interval} stock={mode === 'stock'} vwapTimeZone={vwapTimeZone}
-      futureSessions={chart.data?.futureSessions} type={layout <= 2 ? type : 'candles'} studies={renderedStudies}
-      drawings={layout === 1 ? visibleDrawings : noDrawings}
-      setDrawings={next => props.setDrawings(drawingKey, next)}
+      futureSessions={chart.data?.futureSessions} type={layout <= 2 ? type : 'candles'} appearance={appearance} studies={renderedStudies}
+      drawings={visibleDrawings} setDrawings={next => props.setDrawings(drawingKey, next)}
+      drawingMode={props.drawingMode} onDrawingModeChange={props.onDrawingModeChange} drawingMagnet={props.drawingMagnet}
       compareBars={compare.data?.bars ?? noBars} comparison={comparison ? shortSymbol(comparison) : undefined}
-      replay={!!replay} log={log} section={section} compact={layout > 1}
+      replay={!!replay} log={log} onToggleLog={() => setLog(value => !value)}
+      onOpenAppearance={props.onOpenAppearance} onOpenIndicators={() => setPickerOpen(true)}
+      section={section} compact={layout > 1}
       quoteAxis={!replay && (spotAxis || alignedStockPrice !== undefined || liveRegularTick !== undefined)} latestPrice={latestPrice ?? undefined}
       liveRevision={live.resyncRevision}
       archiveDelta={archiveDelta}
@@ -502,13 +661,17 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
     {flowOpen && canDepth && <Suspense fallback={<div className="empty"><span className="spinner" /> Emir akışı yükleniyor…</div>}><OrderFlow mode={mode} symbol={symbol} /></Suspense>}
     {layout === 1 && !showTrace && <div className="pane-status"><span>{amount(bands.length)} bar</span>
       {chart.saved && !replay && <span>Önbellekten</span>}
-      <span className={!replay && mode === 'live' && live.state === 'live' ? 'positive' : undefined}>
-        {replay ? 'Replay' : mode === 'live' ? live.state === 'live' ? 'Binance Spot · Canlı akış' : 'Anlık görüntü · Akış bekleniyor'
-          : mode === 'stock' ? chart.data?.delaySeconds ? `${Math.ceil(chart.data.delaySeconds / 60)} dk gecikmeli` : 'Sorgulanan mum verisi' : 'Yerel arşiv'}
-      </span>
+      {replay && <span>Replay</span>}
+      {!replay && mode === 'live' && <span className={live.state === 'live' ? 'positive' : undefined}>
+        {live.state === 'live' ? 'Binance Spot · Canlı akış' : 'Anlık görüntü · Akış bekleniyor'}
+      </span>}
+      {!replay && mode === 'stock' && (chart.data?.delaySeconds
+        ? <span>{Math.ceil(chart.data.delaySeconds / 60)} dk gecikmeli</span>
+        : uiPrefs.detailedStatus ? <span>Sorgulanan mum verisi</span> : null)}
+      {!replay && mode === 'lake' && <span>Yerel arşiv</span>}
       {mode === 'live' && !replay && live.coverage === 'gap' && <span role="status" className="muted">Akışta boşluk algılandı</span>}
-      {mode === 'stock' && !replay && stockSessionClosed && !sessionCoverage?.extended && <span>Piyasa kapalı</span>}
-      {sessionCoverage?.extended && !replay && <>
+      {mode === 'stock' && !replay && stockSessionClosed && !sessionCoverage?.extended && uiPrefs.detailedStatus && <span>Piyasa kapalı</span>}
+      {sessionCoverage?.extended && !replay && uiPrefs.detailedStatus && <>
         <span className="chart-session-pre">Açılış öncesi</span><span className="chart-session-post">Kapanış sonrası</span>
         {sessionCoverage.overnight === 'available' ? <span className="chart-session-overnight">
           Gece seansı{overnightDelay ? ` · ${Math.ceil(overnightDelay / 60)} dk gecikmeli` : ''}
@@ -516,7 +679,7 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
       </>}
       {mode === 'stock' && !equity && (stockStream.state === 'live' && liveStockTick
         ? <span className="positive market-pulse"><i /> Canlı akış</span>
-        : <span>{stockStreamEnabled && stockStream.state === 'connecting' ? 'Canlı akış bağlanıyor…' : 'Canlı işlem akışı bağlı değil'}</span>)}
+        : uiPrefs.detailedStatus ? <span>{stockStreamEnabled && stockStream.state === 'connecting' ? 'Canlı akış bağlanıyor…' : 'Canlı işlem akışı bağlı değil'}</span> : null)}
       {!replay && mode === 'stock' && liveStockTick && liveStockTick.bid != null && liveStockTick.ask != null ? (
         <span className="quote-status">Alış {livePrice(liveStockTick.bid)} · Satış {livePrice(liveStockTick.ask)}</span>
       ) : null}
@@ -530,8 +693,8 @@ export const WorkspacePane = memo(function WorkspacePane(props: PaneProps) {
         <button className="delta-import-link" type="button" onClick={props.openBistArchive}>BIST arşivini içe aktar</button>}
       {barUpdatedAt && <span className="bar-update">Mum {millisecondTime(barUpdatedAt)}</span>}
       {bands.length > 0 && <span>İlk bar {projectedTimeLabel(bands[0].time, interval, mode === 'stock')}</span>}
-      {!replay && (chart.paging || chart.done) && <span role="status">{chart.paging ? 'Geçmiş yükleniyor…' : 'Kaynağın ilk barına ulaşıldı'}</span>}
-      {mode !== 'live' && chart.data?.observedAt && <span>Gözlem {timestamp(chart.data.observedAt, true)}</span>}
+      {!replay && (chart.paging || chart.done) && <span role="status">{chart.paging ? 'Geçmiş yükleniyor…' : chart.data?.historyLimitDays ? `Kaynak sınırı (${chart.data.historyLimitDays} gün)` : 'Kaynağın ilk barına ulaşıldı'}</span>}
+      {mode !== 'live' && uiPrefs.detailedStatus && chart.data?.observedAt && <span>Gözlem {timestamp(chart.data.observedAt, true)}</span>}
       <LiveClock /></div>}
   </section>;
 });

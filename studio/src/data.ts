@@ -6,20 +6,40 @@ import { SHARED_STORAGE_KEYS, validateStored } from './storage-validators';
 export type Mode = 'live' | 'stock' | 'lake';
 export const intervals = ['1s', '1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'] as const;
 export type Interval = typeof intervals[number];
-export const stockIntervals: Interval[] = ['1m', '5m', '15m', '30m', '1h', '1d'];
+export const stockIntervals: Interval[] = ['1m', '5m', '15m', '30m', '1h', '1d', '1w'];
+const PAGE_STEP = 840;
+
+export function wantsFullHistory(mode: Mode, interval: Interval): boolean {
+  if (mode === 'stock' || mode === 'lake') return true;
+  return interval === '1d' || interval === '1w';
+}
+export function inferSymbolMode(symbol: string): Mode {
+  return symbol.startsWith('binance:') ? 'live' : 'stock';
+}
 export const seconds: Record<Interval, number> = {
   '1s': 1, '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800,
 };
 export const intervalLabel: Record<Interval, string> = {
   '1s': '1 sn', '1m': '1 dk', '5m': '5 dk', '15m': '15 dk', '30m': '30 dk', '1h': '1 sa', '4h': '4 sa', '1d': '1 gün', '1w': '1 hf',
 };
-export type SymbolInfo = { id: string; label: string; exchange: string; kind: string; currency: string | null; name?: string };
+export type SymbolInfo = {
+  id: string; label: string; exchange: string; kind: string; currency: string | null; name?: string;
+  volume?: number | null; price?: number | null; change?: number | null;
+};
 export type MarketRow = SymbolInfo & {
   price: number; change: number; high: number; low: number; volume: number; quoteVolume: number;
   feed?: FeedIdentity;
 };
 export type StudyField = 'ema20' | 'sma50' | 'rsi14' | 'macd' | 'signal' | 'histogram' | 'upper' | 'middle' | 'lower';
 export type StockSession = 'pre' | 'regular' | 'post' | 'overnight';
+export type SessionPhase = StockSession | 'break';
+export type SessionWindow = { session: SessionPhase; start: number; end: number };
+export type SessionSchedule = {
+  timeZone: string;
+  venue?: string | null;
+  hasExtended: boolean;
+  windows: SessionWindow[];
+};
 export type Bar = {
   time: number; open: number; high: number; low: number; close: number; volume: number | null;
   buyVolume?: number | null; sellVolume?: number | null; trades?: number | null;
@@ -31,7 +51,10 @@ export type BarPage = {
   interval: Interval; observedAt: number | null; bars: Bar[]; delaySeconds?: number | null; venue?: string; supportedIntervals?: Interval[];
   openBar?: StockOpenBar | null;
   futureSessions?: number[];
+  complete?: boolean;
+  historyLimitDays?: number | null;
   feed?: FeedIdentity | null;
+  sessionSchedule?: SessionSchedule;
   sessionCoverage?: {
     extended: boolean;
     overnight: 'available' | 'unavailable' | 'not-configured';
@@ -58,7 +81,10 @@ export type Depth = {
   note?: string;
 };
 export type Health = { engine: string; version: string; lake: boolean; equityLive?: 'iex' | 'sip' | null; stockStream?: 'yahoo' | null };
-export type ChartType = 'candles' | 'bars' | 'line' | 'area' | 'heikin';
+export type ChartType =
+  | 'candles' | 'hollow' | 'volumeCandles' | 'bars' | 'hlcBars' | 'highLow'
+  | 'line' | 'lineMarkers' | 'stepLine' | 'area' | 'hlcArea' | 'baseline'
+  | 'columns' | 'heikin' | 'renko' | 'kagi' | 'lineBreak' | 'rangeBars';
 export type DrawingTool = 'price' | 'trend' | 'fib' | 'ray' | 'extended' | 'priceRay' | 'vertical' | 'rect' | 'label' | 'measure' | 'risk' | 'channel'
   | 'arrow' | 'ellipse' | 'fibExtension' | 'fork' | 'fibTime' | 'crossLine' | 'doubleArrow' | 'triangle' | 'priceRange' | 'dateRange'
   | 'longPosition' | 'shortPosition' | 'fibChannel' | 'fibFan' | 'gannBox' | 'abcd' | 'xabcd' | 'cycleLines' | 'callout';
@@ -183,11 +209,12 @@ async function json<T>(url: string, signal?: AbortSignal): Promise<T> {
   return (await fetchJsonText<T>(url, signal)).data;
 }
 
-export function barsUrl(mode: Mode, symbol: string, interval: Interval, before?: number, limit = 650, includeOpen = false, extended = false) {
+export function barsUrl(mode: Mode, symbol: string, interval: Interval, before?: number, limit = 650, includeOpen = false, extended = false, full = false) {
   const params = new URLSearchParams({ mode, symbol, interval, limit: String(limit) });
   if (before !== undefined) params.set('before', String(before));
   if (mode === 'stock' && includeOpen && before === undefined) params.set('includeOpen', '1');
   if (mode === 'stock' && extended) params.set('extended', '1');
+  if (full && before === undefined) params.set('full', '1');
   return `/api/bars?${params}`;
 }
 
@@ -295,7 +322,9 @@ export function useRequest<T>(url: string | null, refreshMs = 0, keepPrevious = 
 
 export function warmChart(mode: Mode, symbol: string, interval: Interval, extended = false) {
   if (mode === 'lake') return;
-  const url = barsUrl(mode, symbol, interval, undefined, 650, true, extended);
+  const full = wantsFullHistory(mode, interval);
+  const headLimit = mode === 'live' && !full ? PAGE_STEP : 650;
+  const url = barsUrl(mode, symbol, interval, undefined, headLimit, true, extended, full);
   const snapshot = chartSnapshot(url);
   if (snapshot) return;
   void sharedChartRequest(url, () => json<BarPage>(url)).then(page => {
@@ -319,7 +348,9 @@ function sameBar(previous: Bar, next: Bar) {
 }
 
 function useChartHead(mode: Mode, symbol: string, interval: Interval, active: boolean, stockPeriod?: number, extended = false) {
-  const url = barsUrl(mode, symbol, interval, undefined, 650, true, extended);
+  const full = wantsFullHistory(mode, interval);
+  const headLimit = mode === 'live' && !full ? PAGE_STEP : 650;
+  const url = barsUrl(mode, symbol, interval, undefined, headLimit, true, extended, full);
   const cached = chartSnapshot(url);
   const [state, setState] = useState<{ url: string; page?: BarPage; error?: string; saved?: boolean }>();
   const [attempt, setAttempt] = useState({ sequence: 0, reconcile: false });
@@ -365,8 +396,9 @@ function useChartHead(mode: Mode, symbol: string, interval: Interval, active: bo
           return `${u.pathname}${u.search}`;
         };
         const fullUrl = refreshUrl(url);
+        const fullTtl = full ? 1_800_000 : 300_000;
         const incremental = Boolean(current?.page.bars.length && mode !== 'lake' && !(forced && initial && !recovering) &&
-          age < 180000 && Date.now() - current.fullAt < 300000);
+          age < 180000 && Date.now() - current.fullAt < fullTtl);
         const count = interval === '1s' ? 120 : 10;
         let page: BarPage;
         let fullAt = 0;
@@ -385,8 +417,14 @@ function useChartHead(mode: Mode, symbol: string, interval: Interval, active: bo
               const match = byTime.get(bar.time);
               return match && sameBar(match, bar) ? match : bar;
             });
-            const merged = [...prefix, ...tail].slice(-1900);
-            page = { ...fresh, bars: merged.length === existing.length && merged.every((bar, index) => bar === existing[index]) ? existing : merged };
+            const merged = [...prefix, ...tail];
+            page = {
+              ...fresh,
+              complete: current.page.complete,
+              historyLimitDays: fresh.historyLimitDays ?? current.page.historyLimitDays,
+              futureSessions: fresh.futureSessions ?? current.page.futureSessions,
+              bars: merged.length === existing.length && merged.every((bar, index) => bar === existing[index]) ? existing : merged,
+            };
             fullAt = current.fullAt;
           } else {
             page = await sharedChartRequest(fullUrl, () => json<BarPage>(fullUrl, controller.signal));
@@ -430,7 +468,9 @@ function useChartHead(mode: Mode, symbol: string, interval: Interval, active: bo
 }
 
 export function useChartData(mode: Mode, symbol: string, interval: Interval, active = true, stockPeriod?: number, extended = false) {
-  const url = barsUrl(mode, symbol, interval, undefined, 650, true, extended);
+  const full = wantsFullHistory(mode, interval);
+  const headLimit = mode === 'live' && !full ? PAGE_STEP : 650;
+  const url = barsUrl(mode, symbol, interval, undefined, headLimit, true, extended, full);
   const request = useChartHead(mode, symbol, interval, active, stockPeriod, extended);
   const [older, setOlder] = useState<{ url: string; source: string | null; feed?: FeedIdentity | null; bars: Bar[]; done?: boolean; error?: string }>();
   const [paging, setPaging] = useState(false);
@@ -451,8 +491,9 @@ export function useChartData(mode: Mode, symbol: string, interval: Interval, act
     const start = previous.findIndex(bar => bar.time >= latest[0].time);
     return [...(start === -1 ? previous : previous.slice(0, start)), ...latest];
   }, [previous, latest]);
+  const done = Boolean(request.data?.complete || current?.done);
   async function loadMore() {
-    if (inFlight.current || !bars.length || !request.data || current?.done || Date.now() < retryAfter.current) return;
+    if (inFlight.current || !bars.length || !request.data || done || Date.now() < retryAfter.current) return;
     if (mode !== 'lake' && !request.data.feed) return;
     const controller = new AbortController();
     inFlight.current = controller;
@@ -461,14 +502,14 @@ export function useChartData(mode: Mode, symbol: string, interval: Interval, act
     const feed = request.data.feed;
     const earliest = bars[0].time;
     try {
-      const page = await json<BarPage>(barsUrl(mode, symbol, interval, earliest, 650, false, extended), controller.signal);
+      const page = await json<BarPage>(barsUrl(mode, symbol, interval, earliest, PAGE_STEP, false, extended, false), controller.signal);
       if (controller.signal.aborted) return;
       if (page.bars.length && (page.source !== source || (mode !== 'lake' && !sameFeed(feed, page.feed)))) {
         throw new Error('Önceki sayfa farklı bir kaynaktan geldi.');
       }
       const fresh = page.bars.filter(bar => bar.time < earliest);
       if (page.bars.length && !fresh.length) throw new Error('Geçmiş sayfası önceki veriyi tekrar döndürdü.');
-      setOlder({ url, source, feed, bars: fresh.length ? [...fresh, ...bars] : previous ?? [], done: !fresh.length });
+      setOlder({ url, source, feed, bars: fresh.length ? [...fresh, ...bars] : previous ?? [], done: Boolean(page.complete) || !fresh.length });
     } catch (error) {
       if (!controller.signal.aborted) {
         retryAfter.current = Date.now() + 4000;
@@ -484,7 +525,15 @@ export function useChartData(mode: Mode, symbol: string, interval: Interval, act
       }
     }
   }
-  return { ...request, bars, loadMore, paging: paging && Boolean(inFlight.current), pageError: current?.error, done: current?.done };
+  const loadMoreRef = useRef(loadMore);
+  loadMoreRef.current = loadMore;
+  useEffect(() => {
+    if (!active || mode !== 'stock' || interval !== '1m') return;
+    if (done || paging || current?.error || !bars.length || !request.data) return;
+    const timer = window.setTimeout(() => { void loadMoreRef.current(); }, 120);
+    return () => window.clearTimeout(timer);
+  }, [active, mode, interval, done, paging, current?.error, bars.length, request.data]);
+  return { ...request, bars, loadMore, paging: paging && Boolean(inFlight.current), pageError: current?.error, done };
 }
 
 export function download(name: string, text: string, type = 'text/csv;charset=utf-8') {

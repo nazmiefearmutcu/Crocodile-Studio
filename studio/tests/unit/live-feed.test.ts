@@ -115,4 +115,13 @@ test('StockLiveCandles buckets regular/extended sessions and computes dayVolume 
   assert.equal(merged.tail.length, 1);
   assert.equal(merged.tail[0].close, 152.0);
   assert.equal(merged.tail[0].volume, 50);
+
+  // Weekly stock ticks bucket to Monday 00:00 UTC or preserve an earlier active weekly bar
+  const monday = Math.floor(Date.UTC(2026, 10, 16) / 1000);
+  const wednesdayTick = Math.floor(Date.UTC(2026, 10, 18, 16, 0) / 1000);
+  assert.equal(stockBucketTime(wednesdayTick, '1w', undefined, 'regular'), monday);
+  assert.equal(
+    stockBucketTime(wednesdayTick, '1w', { time: monday, open: 1, high: 2, low: 1, close: 2, volume: 1, closed: false }, 'regular'),
+    monday,
+  );
 });

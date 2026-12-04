@@ -13,7 +13,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from operator import ge, gt, le, lt
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -104,8 +104,8 @@ def parse_rule(body: object) -> JsonObject:
         if not isinstance(interval, str) or interval not in BAR_SECONDS:
             raise _invalid("Hisseler için desteklenen bir zaman aralığı seçin.")
         _, _, known = _selection(symbol)
-        if known is not None and known.info.kind == "bond" and interval != "1d":
-            raise _invalid("Tahvil verileri için yalnızca günlük aralık desteklenir.")
+        if known is not None and known.info.kind == "bond" and interval not in ("1d", "1w"):
+            raise _invalid("Tahvil verileri için yalnızca günlük veya haftalık aralık desteklenir.")
     elif mode != "lake":
         raise _invalid("Geçerli bir veri kaynağı seç.")
     if (
@@ -417,7 +417,7 @@ def _lake_bounds(bar: JsonObject, page: JsonObject, interval: int) -> tuple[int,
             mic = "XNYS"
         if mic:
             try:
-                session = datetime.fromtimestamp(start, UTC).date()
+                session = (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=start)).date()
                 calendar = calendar_for(mic)
                 if calendar.is_session(session):
                     scheduled_open = start

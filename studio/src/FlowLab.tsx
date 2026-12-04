@@ -2,9 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AreaSeries, LineStyle, createChart, type IChartApi, type ISeriesApi, type Time, type UTCTimestamp } from 'lightweight-charts';
 import { Activity, ArrowDownUp, BarChartHorizontal, Download, Grid3X3, Search } from 'lucide-react';
 import { baseChartOptions, CHART_COLORS } from './chart-theme';
-import { amount, download, intervalLabel, price, seconds, shortSymbol, timestamp, tone, useRequest, type Bar, type BarPage, type Interval, type Mode } from './data';
+import { amount, download, intervalLabel, price, seconds, shortSymbol, stockIntervals, timestamp, tone, useRequest, type Bar, type BarPage, type Interval, type Mode } from './data';
 import { LiveCandles, millisecondTime, useMarketFeed } from './live-feed';
 import { flowPeriods, type FlowOptions } from './flow-options';
+import { TickerIcon } from './TickerIcon';
 
 type Level = { low: number; high: number };
 type Cell = { index: number; buy: number; sell: number; unknown: number; trades: number };
@@ -12,6 +13,10 @@ type FlowBar = {
   time: number; open: number; high: number; low: number; close: number;
   buy: number; sell: number; unknown: number; delta: number | null; volume: number; trades: number;
   cumulativeDelta: number | null; cells: Cell[];
+};
+type StockDeltaBar = {
+  time: number; open: number; high: number; low: number; close: number;
+  buy: number; sell: number; unknown: number; delta: number; volume: number; cumulativeDelta: number;
 };
 type Flow = {
   symbol: string; source: string | null; mode: Mode; start: number; end: number;
@@ -22,7 +27,6 @@ type Flow = {
 type View = 'footprint' | 'profile' | 'tpo';
 type TradeSide = 'buy' | 'sell' | 'unknown';
 type Trade = { id: string; time: number; amount: number; price: number; side: TradeSide };
-const noTrades = new Map<string, Trade>();
 
 function archiveUrl(symbol: string, settings: FlowOptions, minutes: number, interval: Interval) {
   if (!symbol) return null;
@@ -33,6 +37,59 @@ function archiveUrl(symbol: string, settings: FlowOptions, minutes: number, inte
 }
 
 const noBars: Bar[] = [];
+
+function flowFromBars(
+  symbol: string,
+  inputBars: StockDeltaBar[],
+  levelsCount: number,
+  barSeconds: number,
+  sourceOverride: string,
+): Flow | undefined {
+  if (!inputBars.length) return undefined;
+  let low = inputBars[0].low;
+  let high = inputBars[0].high;
+  for (let i = 1; i < inputBars.length; i++) {
+    if (inputBars[i].low < low) low = inputBars[i].low;
+    if (inputBars[i].high > high) high = inputBars[i].high;
+  }
+  const step = (high - low) / levelsCount;
+  const levels = Array.from({ length: step ? levelsCount : 1 }, (_, index) => ({
+    low: low + step * index, high: low + step * (index + 1),
+  }));
+  const bars: FlowBar[] = inputBars.map(item => {
+    const idx = step ? Math.min(levels.length - 1, Math.floor((item.close - low) / step)) : 0;
+    return {
+      time: item.time,
+      open: item.open,
+      high: item.high,
+      low: item.low,
+      close: item.close,
+      buy: item.buy,
+      sell: item.sell,
+      unknown: item.unknown,
+      delta: item.delta,
+      cumulativeDelta: item.cumulativeDelta,
+      volume: item.volume,
+      trades: 1,
+      cells: [{ index: idx, buy: item.buy, sell: item.sell, unknown: item.unknown, trades: 1 }],
+    };
+  });
+  return {
+    symbol,
+    source: sourceOverride,
+    mode: 'stock',
+    start: inputBars[0].time,
+    end: inputBars[inputBars.length - 1].time,
+    firstAt: inputBars[0].time,
+    lastAt: inputBars[inputBars.length - 1].time,
+    tradeCount: inputBars.length,
+    unknownSideCount: inputBars.filter(b => b.unknown > 0).length,
+    coverage: 'rolling',
+    barSeconds,
+    levels,
+    bars,
+  };
+}
 
 function rollingFlow(
   symbol: string,
@@ -158,7 +215,7 @@ function DeltaChart({ bars, pickBar }: { bars: DeltaPoint[]; pickBar: (time: num
       textColor: CHART_COLORS.mutedText,
       horzGridColor: '#25374d',
       crosshair: undefined,
-      timeScale: { secondsVisible: false },
+      timeScale: { secondsVisible: false, minBarSpacing: 0.04 },
       localization: { priceFormatter: amount, timeFormatter: (value: Time) => timestamp(Number(value)) },
     }));
     api.current = chart;
@@ -205,8 +262,9 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
 }) {
   const [view, setView] = useState<View>('footprint');
   const [selected, setSelected] = useState<number>();
+  const [stockInterval, setStockInterval] = useState<Interval>('1d');
   const period = flowPeriods.find(value => value.minutes === settings.periodMinutes) ?? flowPeriods[3];
-  const step = seconds[period.interval];
+  const step = mode === 'stock' ? seconds[stockInterval] : seconds[period.interval];
   const count = period.minutes * 60 / step;
   const candles = useRef<{ interval: Interval; updates: LiveCandles }>({ interval: period.interval, updates: new LiveCandles() });
   const candlesUrl = mode === 'live' && symbol
@@ -227,7 +285,7 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
       flowThrottle.current = undefined;
     }
     setFlowRevision(revision => revision + 1);
-  }, [period.interval, mode, symbol]);
+  }, [period.interval, mode, symbol, stockInterval]);
   const stream = useMarketFeed(mode === 'live' ? symbol || null : null, period.interval, events => {
     candles.current.updates.apply(events, period.interval, history.at(-1));
     let dirty = false;
@@ -251,18 +309,22 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
     },
   });
   const seed = useRequest<{ trades: Trade[] }>(mode === 'live' && symbol ? `/api/orderflow?symbol=${encodeURIComponent(symbol)}` : null, 10000);
-  const stockSeed = useRequest<{ source: string; sourceLabel?: string; trades: Trade[] }>(
-    mode === 'stock' && symbol ? `/api/orderflow?mode=stock&symbol=${encodeURIComponent(symbol)}` : null, 20000,
+  const stockSeed = useRequest<{ source: string; sourceLabel?: string; trades: Trade[]; deltaBars?: StockDeltaBar[] }>(
+    mode === 'stock' && symbol
+      ? `/api/orderflow?${new URLSearchParams({ mode: 'stock', symbol, interval: stockInterval, full: '1' })}`
+      : null,
+    stockInterval === '1d' || stockInterval === '1w' ? 90000 : 20000,
   );
   const archive = useRequest<Flow>(mode === 'lake' ? archiveUrl(symbol, settings, period.minutes, period.interval) : null);
   const rolling = useMemo(() => rollingFlow(symbol, seed.data?.trades ?? [], recent.current, period.minutes, settings.levels, step),
     [symbol, seed.data, period.minutes, settings.levels, step, flowRevision]);
-  const stockFlow = useMemo(
-    () => mode === 'stock'
-      ? rollingFlow(symbol, stockSeed.data?.trades ?? [], noTrades, period.minutes, settings.levels, step, 'stock', stockSeed.data?.source ?? 'yahoo_chart', true)
-      : undefined,
-    [mode, symbol, stockSeed.data, period.minutes, settings.levels, step],
-  );
+  const stockFlow = useMemo(() => {
+    if (mode !== 'stock' || !stockSeed.data) return undefined;
+    if (stockSeed.data.deltaBars?.length) {
+      return flowFromBars(symbol, stockSeed.data.deltaBars, settings.levels, step, stockSeed.data.source ?? 'yahoo_chart');
+    }
+    return rollingFlow(symbol, stockSeed.data.trades ?? [], new Map(), period.minutes, settings.levels, step, 'stock', stockSeed.data.source ?? 'yahoo_chart', true);
+  }, [mode, symbol, stockSeed.data, period.minutes, settings.levels, step]);
   const data = mode === 'live' ? rolling : mode === 'stock' ? stockFlow : archive.data;
   const cumulative = useMemo(() => mode === 'live' && candleDelta(history, candles.current!.updates.tail(history.at(-1)), count, step),
     [mode, history, count, step, flowRevision]);
@@ -311,7 +373,10 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
   return <section className="analysis-page flow-lab">
     <div className="page-title">
       <div><h1>Emir akışı</h1>
-        <button className="quiet-button flow-symbol" onClick={chooseSymbol}><Search size={15} /> {symbol ? shortSymbol(symbol) : 'Sembol seç'}</button>
+        <button className="quiet-button flow-symbol" onClick={chooseSymbol}>
+          {symbol ? <TickerIcon symbol={symbol} size={18} /> : <Search size={15} />}
+          <span>{symbol ? shortSymbol(symbol) : 'Sembol seç'}</span>
+        </button>
         {mode === 'live' && stream.last && <span className="flow-last-price">{price(stream.last.price)}</span>}
       </div>
       <button className="quiet-button" disabled={!data?.tradeCount} onClick={() => data && exportFlow(data)}><Download size={16} /> Kademeleri indir</button>
@@ -319,16 +384,23 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
     <div className="cvd-head">
       <div><h2>Kümülatif delta</h2><p>Alış hacmi ile satış hacmi arasındaki farkın birikimli toplamı.</p></div>
       <div className="cvd-controls">
-        <div className="segmented" role="group" aria-label="Delta dönemi">
-          {flowPeriods.map(option => <button key={option.minutes} type="button" aria-pressed={period.minutes === option.minutes}
-            className={period.minutes === option.minutes ? 'selected' : ''} onClick={() => { setSelected(undefined); changePeriod(option.minutes); }}>{option.label}</button>)}
-        </div>
+        {mode === 'stock' ? (
+          <div className="segmented" role="group" aria-label="Hisse delta aralığı">
+            {stockIntervals.map(iv => <button key={iv} type="button" aria-pressed={stockInterval === iv}
+              className={stockInterval === iv ? 'selected' : ''} onClick={() => { setSelected(undefined); setStockInterval(iv); }}>{intervalLabel[iv]}</button>)}
+          </div>
+        ) : (
+          <div className="segmented" role="group" aria-label="Delta dönemi">
+            {flowPeriods.map(option => <button key={option.minutes} type="button" aria-pressed={period.minutes === option.minutes}
+              className={period.minutes === option.minutes ? 'selected' : ''} onClick={() => { setSelected(undefined); changePeriod(option.minutes); }}>{option.label}</button>)}
+          </div>
+        )}
         <strong className={tone(displayedDelta)}>{amount(displayedDelta)}</strong>
       </div>
     </div>
     {error && <div className="inline-error" role="alert">{error}</div>}
     {deltaBars?.some(item => item.cumulativeDelta != null)
-      ? <DeltaChart key={period.minutes} bars={deltaBars} pickBar={setSelected} />
+      ? <DeltaChart key={`${mode}:${symbol}:${mode === 'stock' ? stockInterval : period.minutes}`} bars={deltaBars} pickBar={setSelected} />
       : symbol && <div className="empty">{series.loading || archive.loading || stockSeed.loading ? 'Dönemin verileri yükleniyor…' : 'Bu dönem için delta verisi bulunamadı.'}</div>}
     {cumulative && <div className="flow-coverage">
       <span>{timestamp(cumulative.bars[0]?.time)} – {timestamp(cumulative.bars.at(-1)?.time)}</span>
@@ -343,56 +415,59 @@ export function FlowLab({ mode, symbol, settings, changePeriod, chooseSymbol }: 
           {stream.state === 'live' ? <><i /> Canlı akış</> : 'Anlık görüntü · Akış bekleniyor'}
         </strong><span>Kademe kayıtları {timestamp(data.firstAt)} itibarıyla</span>
           <span>Son işlem {data.lastAt == null ? '—' : millisecondTime(data.lastAt * 1000)}</span></>
-          : mode === 'stock' ? <><strong>{stockSeed.data?.sourceLabel ?? 'Türetilmiş akış · 1 dk bar (tick kuralı)'}</strong>
-            <span>{timestamp(data.firstAt)} – {timestamp(data.lastAt)}</span></>
+          : mode === 'stock' ? <><strong>{stockSeed.data?.sourceLabel ?? 'Türetilmiş akış (tick kuralı)'}</strong>
+            <span>{timestamp(data.firstAt)} – {timestamp(data.lastAt)} · {amount(data.bars.length)} bar</span></>
           : <><strong>Arşiv kayıtları</strong><span>{timestamp(data.firstAt)} – {timestamp(data.lastAt)}</span></>}
       </div>
-      {!data.tradeCount ? <div className="empty">Bu aralıkta işlem kaydı bulunamadı.</div> : <>
-        <div className="market-metrics flow-metrics">
-          <div><span>İşlem kaydı</span><strong>{amount(data.tradeCount)}</strong></div>
-          <div><span>Agresif alış miktarı</span><strong className="positive">{amount(totals.buy)}</strong></div>
-          <div><span>Agresif satış miktarı</span><strong className="negative">{amount(totals.sell)}</strong></div>
-          <div><span>Yönü belirsiz miktar</span><strong>{amount(totals.unknown)}</strong><small>{data.unknownSideCount} kayıt</small></div>
-        </div>
-        <div className="flow-result-head footprint-tools">
-          <div className="segmented" aria-label="Emir akışı analizi">
-            <button className={view === 'footprint' ? 'selected' : ''} onClick={() => setView('footprint')}><Grid3X3 size={16} /> Footprint</button>
-            <button className={view === 'profile' ? 'selected' : ''} onClick={() => setView('profile')}><BarChartHorizontal size={16} /> Hacim profili</button>
-            <button className={view === 'tpo' ? 'selected' : ''} onClick={() => setView('tpo')}><Activity size={16} /> TPO</button>
+      {!data.tradeCount ? <div className="empty">Bu aralıkta işlem kaydı bulunamadı.</div> : <div className="flow-lower-grid">
+        <aside className="flow-summary-sidebar" aria-label="Delta özeti">
+          <div><span>Kayıt / Mum</span><strong>{amount(data.tradeCount)}</strong></div>
+          <div><span>Agresif alış</span><strong className="positive">{amount(totals.buy)}</strong></div>
+          <div><span>Agresif satış</span><strong className="negative">{amount(totals.sell)}</strong></div>
+          <div><span>Net delta</span><strong className={tone(totals.buy - totals.sell)}>{amount(totals.buy - totals.sell)}</strong></div>
+          {totals.unknown > 0 && <div><span>Yönü belirsiz</span><strong>{amount(totals.unknown)}</strong><small>{data.unknownSideCount} kayıt</small></div>}
+        </aside>
+        <div className="flow-detail-main">
+          <div className="flow-result-head footprint-tools">
+            <div className="segmented" aria-label="Emir akışı analizi">
+              <button className={view === 'footprint' ? 'selected' : ''} onClick={() => setView('footprint')}><Grid3X3 size={16} /> Footprint</button>
+              <button className={view === 'profile' ? 'selected' : ''} onClick={() => setView('profile')}><BarChartHorizontal size={16} /> Hacim profili</button>
+              <button className={view === 'tpo' ? 'selected' : ''} onClick={() => setView('tpo')}><Activity size={16} /> TPO</button>
+            </div>
+            {bar && <span className="muted">{timestamp(bar.time)} · {bar.trades} kayıt · Δ {amount(bar.delta)}</span>}
           </div>
-          {bar && <span className="muted">{timestamp(bar.time)} · {bar.trades} işlem kaydı · Δ {amount(bar.delta)}</span>}
+          {view === 'footprint' ? <>
+            <p className="strategy-note">Hücreler {data.bars.length > 24 ? 'son 24 bardaki' : ''} satış ve alış miktarlarını gösterir. Başlığa veya delta grafiğine tıklayarak barı seç.</p>
+            <div className="table-scroll footprint-table"><table>
+              <thead><tr><th>Fiyat kademesi</th>{bars.map(item => <th key={item.time} className={item.time === bar?.time ? 'selected-cell' : ''}>
+                <button onClick={() => setSelected(item.time)} title={timestamp(item.time)}>{timeOfDay(item.time)}</button></th>)}</tr></thead>
+              <tbody>{data.levels.map((level, index) => <tr key={index}>
+                <th>{levelLabel(level)}</th>{bars.map((item, offset) => {
+                  const cell = tapeMap[offset].get(index);
+                  const delta = cell ? cell.buy - cell.sell : 0;
+                  const alpha = Math.min(.58, Math.abs(delta) / maxDelta * .58);
+                  const color = delta >= 0 ? `rgba(51, 178, 142, ${alpha})` : `rgba(242, 105, 131, ${alpha})`;
+                  return <td className={item.time === bar?.time ? 'selected-cell' : ''} key={item.time} style={{ backgroundColor: cell ? color : undefined }}
+                    title={cell ? `${cell.trades} kayıt, yönü belirsiz miktar ${amount(cell.unknown)}` : undefined}>
+                    {cell ? <><span className="negative">{amount(cell.sell)}</span><span className="foot-separator"> / </span><span className="positive">{amount(cell.buy)}</span>{cell.unknown > 0 && <small> ?{amount(cell.unknown)}</small>}</> : '·'}
+                  </td>;
+                })}
+              </tr>).reverse()}</tbody>
+            </table></div>
+          </> : <div className="flow-profile">
+            <p className="strategy-note">{view === 'tpo' ? 'Her fiyat kademesinde işlem görülen farklı zaman dilimi sayısı.' : 'Seçilen aralıktaki tüm barların fiyat kademelerine göre hacmi.'}</p>
+            <div className="profile-head"><span>Fiyat kademesi</span><span>{view === 'tpo' ? 'İşlem görülen barlar' : 'Alış, satış ve belirsiz yön'}</span><span>Toplam</span></div>
+            {[...summary].reverse().map(row => <div className="profile-level" key={row.index}>
+              <span>{levelLabel(data.levels[row.index])}</span>
+              <div className="profile-track" aria-label={view === 'tpo' ? `${row.timeSlots} zaman dilimi` : `Alış ${amount(row.buy)}, satış ${amount(row.sell)}, belirsiz ${amount(row.unknown)}`}>
+                {view === 'tpo' ? <i className="tpo-track" style={{ width: `${row.timeSlots / maxValue * 100}%` }} /> : <>
+                  <i style={{ width: `${row.buy / maxValue * 100}%` }} /><i style={{ width: `${row.sell / maxValue * 100}%` }} /><i style={{ width: `${row.unknown / maxValue * 100}%` }} />
+                </>}
+              </div><span>{view === 'tpo' ? row.timeSlots : amount(row.buy + row.sell + row.unknown)}</span>
+            </div>)}
+          </div>}
         </div>
-        {view === 'footprint' ? <>
-          <p className="strategy-note">Hücreler {data.bars.length > 24 ? 'son 24 bardaki' : ''} satış ve alış miktarlarını gösterir. Başlığa veya delta grafiğine tıklayarak barı seç.</p>
-          <div className="table-scroll footprint-table"><table>
-            <thead><tr><th>Fiyat kademesi</th>{bars.map(item => <th key={item.time} className={item.time === bar?.time ? 'selected-cell' : ''}>
-              <button onClick={() => setSelected(item.time)} title={timestamp(item.time)}>{timeOfDay(item.time)}</button></th>)}</tr></thead>
-            <tbody>{data.levels.map((level, index) => <tr key={index}>
-              <th>{levelLabel(level)}</th>{bars.map((item, offset) => {
-                const cell = tapeMap[offset].get(index);
-                const delta = cell ? cell.buy - cell.sell : 0;
-                const alpha = Math.min(.58, Math.abs(delta) / maxDelta * .58);
-                const color = delta >= 0 ? `rgba(51, 178, 142, ${alpha})` : `rgba(242, 105, 131, ${alpha})`;
-                return <td className={item.time === bar?.time ? 'selected-cell' : ''} key={item.time} style={{ backgroundColor: cell ? color : undefined }}
-                  title={cell ? `${cell.trades} kayıt, yönü belirsiz miktar ${amount(cell.unknown)}` : undefined}>
-                  {cell ? <><span className="negative">{amount(cell.sell)}</span><span className="foot-separator"> / </span><span className="positive">{amount(cell.buy)}</span>{cell.unknown > 0 && <small> ?{amount(cell.unknown)}</small>}</> : '·'}
-                </td>;
-              })}
-            </tr>).reverse()}</tbody>
-          </table></div>
-        </> : <div className="flow-profile">
-          <p className="strategy-note">{view === 'tpo' ? 'Her fiyat kademesinde işlem görülen farklı zaman dilimi sayısı.' : 'Seçilen aralıktaki tüm barların fiyat kademelerine göre hacmi.'}</p>
-          <div className="profile-head"><span>Fiyat kademesi</span><span>{view === 'tpo' ? 'İşlem görülen barlar' : 'Alış, satış ve belirsiz yön'}</span><span>Toplam</span></div>
-          {[...summary].reverse().map(row => <div className="profile-level" key={row.index}>
-            <span>{levelLabel(data.levels[row.index])}</span>
-            <div className="profile-track" aria-label={view === 'tpo' ? `${row.timeSlots} zaman dilimi` : `Alış ${amount(row.buy)}, satış ${amount(row.sell)}, belirsiz ${amount(row.unknown)}`}>
-              {view === 'tpo' ? <i className="tpo-track" style={{ width: `${row.timeSlots / maxValue * 100}%` }} /> : <>
-                <i style={{ width: `${row.buy / maxValue * 100}%` }} /><i style={{ width: `${row.sell / maxValue * 100}%` }} /><i style={{ width: `${row.unknown / maxValue * 100}%` }} />
-              </>}
-            </div><span>{view === 'tpo' ? row.timeSlots : amount(row.buy + row.sell + row.unknown)}</span>
-          </div>)}
-        </div>}
-      </>}
+      </div>}
     </>}
   </section>;
 }

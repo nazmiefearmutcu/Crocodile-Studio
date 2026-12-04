@@ -47,6 +47,9 @@ BINANCE = "https://data-api.binance.vision/api/v3"
 INTERVALS = frozenset({"1s", "1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"})
 PAGE_SIZE = 1000
 WARMUP = 160
+FULL_SPOT_INTERVALS = frozenset({"1d", "1w"})
+MAX_SPOT_FULL_PAGES = 15
+MAX_FULL_BARS = 50_000
 SYMBOL_LIMIT = 60
 OVERVIEW_TTL = 25
 NS_PER_SECOND = 1_000_000_000
@@ -355,7 +358,9 @@ class MarketData:
         before: int | None,
         *,
         reconcile: bool = False,
+        full: bool = False,
     ) -> JsonObject:
+        full = full and before is None
         if mode == "stock":
             if TYPE_CHECKING:
                 from .stocks import stock_bars
@@ -364,17 +369,29 @@ class MarketData:
                     from .stocks import stock_bars
                 else:
                     from stocks import stock_bars
-            return await stock_bars(self, symbol, interval, limit, before)
-        key: tuple[object, ...] = ("bars", mode, symbol, interval, limit, before)
+            return await stock_bars(self, symbol, interval, limit, before, full=full)
         if mode == "lake":
+            key: tuple[object, ...] = ("bars", mode, symbol, interval, limit, before, full)
             return await self.cache.get(
                 key,
                 15,
                 lambda: asyncio.to_thread(
-                    lake_bars, self.data_dir, symbol, interval, limit, before
+                    lake_bars, self.data_dir, symbol, interval, limit, before, full=full
                 ),
             )
         raw = _spot_pair(symbol)
+        if full and interval in FULL_SPOT_INTERVALS:
+            full_key: tuple[object, ...] = (
+                "bars",
+                mode,
+                symbol,
+                interval,
+                "full",
+                "reconcile" if reconcile else None,
+            )
+            ttl = 2 if reconcile else (60 if interval == "1w" else 20)
+            return await self.cache.get(full_key, ttl, lambda: self._spot_full_bars(raw, interval))
+        key = ("bars", mode, symbol, interval, limit, before)
         if reconcile and before is None:
             # Reconnects need a new head, shared by panes that observe the same interruption.
             key = (*key, "reconcile")
@@ -388,11 +405,13 @@ class MarketData:
         symbol = _spot_symbol(raw[:-4])
         rows: dict[int, JsonObject] = {}
         observed_at = None
+        complete = before is not None and before <= 0
         if before is None or before > 0:
+            req_limit = min(PAGE_SIZE, limit + WARMUP)
             params: dict[str, str | int] = {
                 "symbol": raw,
                 "interval": interval,
-                "limit": min(PAGE_SIZE, limit + WARMUP),
+                "limit": req_limit,
             }
             if before is not None:
                 params["endTime"] = before * 1000 - 1
@@ -406,52 +425,8 @@ class MarketData:
             )
             observed_ns = now_ns()
             observed_at = observed_ns // NS_PER_SECOND
-            try:
-                if not isinstance(data, list):
-                    raise TypeError("kline response must be a list")
-                records = parse_klines_page(data, "binance", raw, interval, observed_ns)
-                ends_ms = [int(item[6]) for item in data]
-            except (IndexError, TypeError, ValueError, OverflowError) as exc:
-                raise _bad_response("klines") from exc
-            for record, end_ms in zip(records, ends_ms, strict=True):
-                if record.source_ts is None:
-                    continue
-                timestamp = record.source_ts // NS_PER_SECOND
-                prices = {
-                    "open": record.open,
-                    "high": record.high,
-                    "low": record.low,
-                    "close": record.close,
-                }
-                if before is not None and timestamp >= before:
-                    continue
-                if (
-                    not all(math.isfinite(value) and value > 0 for value in prices.values())
-                    or not prices["low"]
-                    <= min(prices["open"], prices["close"])
-                    <= max(prices["open"], prices["close"])
-                    <= prices["high"]
-                    or not math.isfinite(record.volume)
-                    or record.volume < 0
-                    or (
-                        record.buy_volume is not None
-                        and not (
-                            math.isfinite(record.buy_volume)
-                            and 0 <= record.buy_volume <= record.volume
-                        )
-                    )
-                ):
-                    continue
-                rows[timestamp] = {
-                    "time": timestamp,
-                    "sourceTimeNs": str(record.source_ts),
-                    "closed": clock_ms > end_ms,
-                    **prices,
-                    "volume": record.volume,
-                    "buyVolume": _finite(record.buy_volume),
-                    "sellVolume": _finite(record.sell_volume),
-                    "trades": record.num_trades,
-                }
+            rows = _parse_spot_klines(raw, interval, data, clock_ms, observed_ns, before)
+            complete = len(data) < req_limit
         page = _bars_response(
             symbol,
             "binance",
@@ -461,6 +436,99 @@ class MarketData:
             _indicators([rows[timestamp] for timestamp in sorted(rows)], limit),
         )
         page["feed"] = binance_spot_feed("poll")
+        page["complete"] = complete
+        return page
+
+    async def _spot_full_bars(self, raw: str, interval: str) -> JsonObject:
+        symbol = _spot_symbol(raw[:-4])
+        rows: dict[int, JsonObject] = {}
+        observed_at: int | None = None
+        before: int | None = None
+        complete = False
+        clock_ms = now_ns() // 1_000_000
+        pages_fetched = 0
+
+        async def fetch_page(cutoff: int | None) -> tuple[list[Any], int, int]:
+            params: dict[str, str | int] = {
+                "symbol": raw,
+                "interval": interval,
+                "limit": PAGE_SIZE,
+            }
+            if cutoff is not None:
+                params["endTime"] = cutoff * 1000 - 1
+            req_ms = now_ns() // 1_000_000
+            if cutoff is None:
+                self._last_server_ms = None
+            data = await self._get("klines", params)
+            page_clock = (
+                min(req_ms, self._last_server_ms)
+                if cutoff is None and self._last_server_ms is not None
+                else clock_ms
+            )
+            return list(data) if isinstance(data, list) else [], page_clock, now_ns()
+
+        while pages_fetched < MAX_SPOT_FULL_PAGES:
+            wave_size = 4 if before is not None and interval == "1d" and PAGE_SIZE >= 100 else 1
+            remaining_pages = MAX_SPOT_FULL_PAGES - pages_fetched
+            wave_count = min(wave_size, remaining_pages)
+            step_seconds = 604_800 if interval == "1w" else 86_400
+            cutoffs = [
+                None if before is None else max(1, before - idx * PAGE_SIZE * step_seconds)
+                for idx in range(wave_count)
+            ]
+            # Stop if consecutive cutoffs collapse below epoch 1
+            unique_cutoffs: list[int | None] = []
+            for c in cutoffs:
+                if c is not None and unique_cutoffs and unique_cutoffs[-1] == c:
+                    break
+                unique_cutoffs.append(c)
+            pages_fetched += len(unique_cutoffs)
+            responses = await asyncio.gather(
+                *(fetch_page(c) for c in unique_cutoffs), return_exceptions=True
+            )
+            reached_end = False
+            next_before = before
+            for cutoff, result in zip(unique_cutoffs, responses, strict=True):
+                if isinstance(result, BaseException):
+                    if cutoff is None or len(unique_cutoffs) == 1:
+                        raise result
+                    reached_end = True
+                    break
+                data, page_clock, obs_ns = result
+                if cutoff is None:
+                    clock_ms = page_clock
+                if observed_at is None:
+                    observed_at = obs_ns // NS_PER_SECOND
+                batch = _parse_spot_klines(raw, interval, data, page_clock, obs_ns, cutoff)
+                if not data or not batch:
+                    complete = True
+                    reached_end = True
+                    break
+                earliest = min(batch)
+                if cutoff is not None and earliest >= cutoff:
+                    reached_end = True
+                    break
+                rows.update(batch)
+                if len(data) < PAGE_SIZE or earliest <= 0:
+                    complete = True
+                    reached_end = True
+                    break
+                next_before = earliest
+            if reached_end or next_before is None:
+                break
+            before = next_before
+
+        sorted_bars = [rows[timestamp] for timestamp in sorted(rows)]
+        page = _bars_response(
+            symbol,
+            "binance",
+            "live",
+            interval,
+            observed_at,
+            _indicators(sorted_bars, len(sorted_bars)),
+        )
+        page["feed"] = binance_spot_feed("poll")
+        page["complete"] = complete
         return page
 
     async def overview(self) -> JsonObject:
@@ -574,6 +642,63 @@ class MarketData:
             "lastAt": trades[-1]["time"] if trades else None,
             "trades": trades,
         }
+
+
+def _parse_spot_klines(
+    raw: str,
+    interval: str,
+    data: Any,
+    clock_ms: int,
+    observed_ns: int,
+    before: int | None,
+) -> dict[int, JsonObject]:
+    try:
+        if not isinstance(data, list):
+            raise TypeError("kline response must be a list")
+        records = parse_klines_page(data, "binance", raw, interval, observed_ns)
+        ends_ms = [int(item[6]) for item in data]
+    except (IndexError, TypeError, ValueError, OverflowError) as exc:
+        raise _bad_response("klines") from exc
+    rows: dict[int, JsonObject] = {}
+    for record, end_ms in zip(records, ends_ms, strict=True):
+        if record.source_ts is None:
+            continue
+        timestamp = record.source_ts // NS_PER_SECOND
+        prices = {
+            "open": record.open,
+            "high": record.high,
+            "low": record.low,
+            "close": record.close,
+        }
+        if before is not None and timestamp >= before:
+            continue
+        if (
+            not all(math.isfinite(value) and value > 0 for value in prices.values())
+            or not prices["low"]
+            <= min(prices["open"], prices["close"])
+            <= max(prices["open"], prices["close"])
+            <= prices["high"]
+            or not math.isfinite(record.volume)
+            or record.volume < 0
+            or (
+                record.buy_volume is not None
+                and not (
+                    math.isfinite(record.buy_volume) and 0 <= record.buy_volume <= record.volume
+                )
+            )
+        ):
+            continue
+        rows[timestamp] = {
+            "time": timestamp,
+            "sourceTimeNs": str(record.source_ts),
+            "closed": clock_ms > end_ms,
+            **prices,
+            "volume": record.volume,
+            "buyVolume": _finite(record.buy_volume),
+            "sellVolume": _finite(record.sell_volume),
+            "trades": record.num_trades,
+        }
+    return rows
 
 
 def _bars_response(
@@ -729,8 +854,11 @@ def lake_bars(
     before: int | None,
     *,
     source_eligible: Callable[[JsonObject, JsonObject], bool] | None = None,
+    full: bool = False,
 ) -> JsonObject:
     rows = []
+    full = full and before is None
+    fetch_limit = (MAX_FULL_BARS + 1) if full else (limit + WARMUP)
     if data_dir.is_dir():
         try:
             with Catalog(data_dir) as catalog:
@@ -742,16 +870,27 @@ def lake_bars(
                         relation,
                         symbol,
                         interval,
-                        limit + WARMUP,
+                        fetch_limit,
                         before,
                         source_eligible=source_eligible,
                     )
         except (duckdb.Error, OSError) as exc:
             raise ApiError(503, "archive_unavailable", "Arşiv mumları şu anda okunamıyor.") from exc
     if not rows:
-        return _bars_response(
+        empty = _bars_response(
             _lake_symbol(symbol, None, None, None, None), None, "lake", interval, None, []
         )
+        empty["complete"] = True
+        return empty
+
+    if full:
+        complete = len(rows) <= MAX_FULL_BARS
+        if not complete:
+            rows = rows[:MAX_FULL_BARS]
+        target_limit = len(rows)
+    else:
+        complete = len(rows) < fetch_limit
+        target_limit = limit
 
     first = rows[0]
     metadata = _lake_symbol(
@@ -780,13 +919,20 @@ def lake_bars(
             }
         )
     latest_observed = max(
-        (row["local_ts"] for row in rows[:limit] if row["local_ts"] and row["local_ts"] > 0),
+        (row["local_ts"] for row in rows[:target_limit] if row["local_ts"] and row["local_ts"] > 0),
         default=None,
     )
     observed_at = latest_observed // NS_PER_SECOND if latest_observed is not None else None
-    return _bars_response(
-        metadata, first["source"], "lake", interval, observed_at, _indicators(bars, limit)
+    page = _bars_response(
+        metadata,
+        first["source"],
+        "lake",
+        interval,
+        observed_at,
+        _indicators(bars, target_limit),
     )
+    page["complete"] = complete
+    return page
 
 
 def _lake_page(

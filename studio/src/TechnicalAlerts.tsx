@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Activity, Bell, Check, CirclePause, CirclePlay, Plus, Trash2, X } from 'lucide-react';
+import { Bell, Check, CirclePause, CirclePlay, Plus, Trash2, X } from 'lucide-react';
 import {
   alertFields, alertOperators, intervals, intervalLabel, price, shortSymbol, stockIntervals, timestamp, useRequest, writeRequest,
   type AlertField, type AlertOperator, type AlertState, type Interval, type Mode, type Overview,
@@ -89,7 +89,7 @@ export function TechnicalAlerts({ state, error, overview, selection, refresh, qu
 
   return <section className="analysis-page alert-workbench">
     <div className="page-title">
-      <div><h1>Alarmlar</h1><div className="monitor-tag"><Activity size={16} /><span>{state?.monitor.lastCycleAt ? 'Alarmlar izleniyor' : 'İzleme başlatılıyor…'}</span></div></div>
+      <div><h1>Alarmlar</h1></div>
       {quick && <button className="accent-button" onClick={quick}><Bell size={16} /> Fiyat alarmı</button>}
     </div>
     <div className="market-metrics">
@@ -168,6 +168,5 @@ export function TechnicalAlerts({ state, error, overview, selection, refresh, qu
         </div>
       </div>
     </div>
-    <p className="strategy-note">Crocodile çalıştığı sürece tarayıcı kapalıyken de alarmlar izlenir. Bağlantı geri geldiğinde son 240 mum kontrol edilir.</p>
   </section>;
 }

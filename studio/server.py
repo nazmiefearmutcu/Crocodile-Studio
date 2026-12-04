@@ -40,7 +40,14 @@ if TYPE_CHECKING:
     from .market import INTERVALS, PAGE_SIZE, ApiError, JsonObject, MarketData, _spot_pair
     from .stock_delta import stock_volume_delta
     from .stock_stream import StudioStockStream
-    from .stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
+    from .stocks import (
+        BAR_SECONDS,
+        asset_board,
+        stock_bars,
+        stock_depth,
+        stock_orderflow,
+        stock_quote,
+    )
     from .strategy_data import run_strategy
 else:
     if __package__:
@@ -59,7 +66,14 @@ else:
         from .market import INTERVALS, PAGE_SIZE, ApiError, JsonObject, MarketData, _spot_pair
         from .stock_delta import stock_volume_delta
         from .stock_stream import StudioStockStream
-        from .stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
+        from .stocks import (
+            BAR_SECONDS,
+            asset_board,
+            stock_bars,
+            stock_depth,
+            stock_orderflow,
+            stock_quote,
+        )
         from .strategy_data import run_strategy
     else:
         from __init__ import STUDIO_VERSION
@@ -77,7 +91,14 @@ else:
         from market import INTERVALS, PAGE_SIZE, ApiError, JsonObject, MarketData, _spot_pair
         from stock_delta import stock_volume_delta
         from stock_stream import StudioStockStream
-        from stocks import asset_board, stock_bars, stock_depth, stock_orderflow, stock_quote
+        from stocks import (
+            BAR_SECONDS,
+            asset_board,
+            stock_bars,
+            stock_depth,
+            stock_orderflow,
+            stock_quote,
+        )
         from strategy_data import run_strategy
 
 log = logging.getLogger(__name__)
@@ -124,7 +145,9 @@ def _json(
         data,
         status=status,
         headers={"Cache-Control": "no-store", **(headers or {})},
-        dumps=lambda value: json.dumps(value, ensure_ascii=False, allow_nan=False),
+        dumps=lambda value: json.dumps(
+            value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ),
     )
 
 
@@ -158,7 +181,15 @@ async def _local_requests(
                 or fetch_site not in (None, "same-origin", "none")
             ):
                 raise ApiError(403, "invalid_origin", "İstek bu çalışma alanından gelmeli.")
-        return await handler(request)
+        response = await handler(request)
+        if (
+            isinstance(response, web.Response)
+            and response.content_type == "application/json"
+            and isinstance(response.body, (bytes, bytearray))
+            and len(response.body) > 4096
+        ):
+            response.enable_compression()
+        return response
     except ApiError as exc:
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
         return _error(exc.status, exc.code, str(exc), headers)
@@ -479,6 +510,7 @@ async def _bars(request: web.Request) -> web.Response:
             "Sayfalama zamanı Unix saniyesi olmalı.",
         )
     )
+    full = request.query.get("full") == "1" and cutoff is None
     market = request.app[MARKET]
     if mode == "stock":
         return _json(
@@ -490,11 +522,14 @@ async def _bars(request: web.Request) -> web.Response:
                 cutoff,
                 include_open=request.query.get("includeOpen") == "1",
                 extended=request.query.get("extended") == "1",
+                full=full,
             )
         )
     if mode == "live" and cutoff is None and request.query.get("reconcile") == "1":
-        return _json(await market.bars(symbol, interval, limit, mode, None, reconcile=True))
-    return _json(await market.bars(symbol, interval, limit, mode, cutoff))
+        return _json(
+            await market.bars(symbol, interval, limit, mode, None, reconcile=True, full=full)
+        )
+    return _json(await market.bars(symbol, interval, limit, mode, cutoff, full=full))
 
 
 async def _quote(request: web.Request) -> web.Response:
@@ -509,7 +544,9 @@ async def _volume_delta(request: web.Request) -> web.Response:
     if interval not in INTERVALS:
         raise ApiError(400, "invalid_interval", "Desteklenen bir zaman aralığı seçin.")
     message = "Hacim deltası için geçerli bir tarih aralığı seçin."
-    start = _integer(request.query.get("start", ""), 0, 9_223_372_036, "start", message)
+    start = _integer(
+        request.query.get("start", ""), -9_223_372_036, 9_223_372_036, "start", message
+    )
     end = _integer(request.query.get("end", ""), start, 9_223_372_036, "end", message)
     return _json(
         await stock_volume_delta(
@@ -664,7 +701,17 @@ async def _orderflow(request: web.Request) -> web.Response:
     if mode == "live":
         return _json(await request.app[MARKET].orderflow(_symbol(request)))
     if mode == "stock":
-        return _json(await stock_orderflow(request.app[MARKET], _symbol(request)))
+        interval = request.query.get("interval", "1m")
+        if interval not in BAR_SECONDS:
+            raise ApiError(400, "invalid_interval", "Desteklenen bir zaman aralığı seçin.")
+        return _json(
+            await stock_orderflow(
+                request.app[MARKET],
+                _symbol(request),
+                interval=interval,
+                full=request.query.get("full") == "1",
+            )
+        )
     raise ApiError(
         400,
         "unsupported_orderflow",
